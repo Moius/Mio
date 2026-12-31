@@ -396,6 +396,33 @@ class Schedule(Cases):
             repo.verify('a'*64,dict(sample,samples=[sample]))
         self.assertEqual(repo.raw.call_count,2)
 
+    def test_retry_checks_only_unfinished_stores(self):
+        self.cfg.update(weekday=3,minute=0,cleanup=True)
+        self.inventory(['a'],['b'])
+        first,last=self.stores['origin'],self.stores['other']
+        last.raw.side_effect=[TimeoutError,TimeoutError,b'',b'']
+        for now in (1,11,31):
+            engine=backup.Engine(self.root,'fixture','UTC',self.cfg,self.stores,self.collect)
+            result=engine.tick(now)
+            if now<31:
+                self.assertIn('maintenance',result['faults'])
+                first.preview.assert_not_called()
+        self.assertFalse(result['faults'])
+        for repo,attempts in ((first,1),(last,3)):
+            self.assertEqual([c.args for c in repo.raw.call_args_list],
+                             [('check','--read-data')]*attempts+[('prune',)])
+
+    def test_interrupted_store_check(self):
+        self.cfg.update(weekday=3,minute=0)
+        self.stores['other'].raw.side_effect=SystemExit
+        with self.assertRaises(SystemExit):
+            self.engine.tick(1)
+        self.stores['other'].raw.side_effect=None
+        engine=backup.Engine(self.root,'fixture','UTC',self.cfg,self.stores,self.collect)
+        self.assertFalse(engine.tick(2)['faults'])
+        self.assertEqual(self.stores['origin'].raw.call_count,1)
+        self.assertEqual(self.stores['other'].raw.call_count,2)
+
     def test_cleanup_retry_reuses_completed_check(self):
         self.cfg.update(weekday=3,minute=0,cleanup=True)
         self.inventory(['f','a'],['b'])

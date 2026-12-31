@@ -254,9 +254,14 @@ class Engine:
         full=weekly and dt.date.fromisoformat(self.s['check_due']).day<=7
         def service():
             if weekly and self.s['slots'].get('.checked')!=self.s['check_due']:
-                for repo in self.stores.values():
+                for key,repo in self.stores.items():
+                    slot='.checked.'+key
+                    if self.s['slots'].get(slot)==self.s['check_due']:
+                        continue
                     repo.identify()
                     repo.raw('check',*(['--read-data'] if full else []),consume=discard)
+                    self.s['slots'][slot]=self.s['check_due']
+                    self._save()
                 # Retain the prune request across cleanup retries, not another full read.
                 self.s['slots']['.checked']=self.s['check_due']
                 self._save()
