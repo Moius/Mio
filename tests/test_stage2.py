@@ -112,6 +112,35 @@ class Setup(unittest.TestCase):
             with self.assertRaises(ValueError):
                 layout.validate(self.spec|changes,hooks)
 
+    def test_writer_groups(self):
+        from types import SimpleNamespace
+        stage=stage2.Stage(self.root)
+        generation='a'*64
+        grant=dict(id=generation,build='b'*64)
+        state.save(stage.index,dict(grant,mode='active'))
+        state.save(stage.grants/generation,grant)
+        writers=self.spec['writers']
+        writers.update(other=dict(hook='a'),observer=dict(hook='a',lock_group='observe'))
+        layout.validate(self.spec,dict(a=dict(kind='action')))
+        local=SimpleNamespace(resources=dict(rollout=self.spec))
+        def execute(_,hook,key,context):
+            if key=='job':
+                for action in ('job','other'):
+                    with self.assertRaises(BlockingIOError):
+                        stage.run(generation,action)
+                with self.assertRaises(BlockingIOError):
+                    stage.stop('stopped '+generation)
+                return stage.run(generation,'observer')
+            return key
+        with patch.object(stage,'inspect'),patch.object(stage,'local',return_value=local), \
+             patch.object(stage2,'private',execute):
+            self.assertEqual(stage.run(generation,'job'),'observer')
+            with state.exclusive(self.root),self.assertRaises(BlockingIOError):
+                stage.run(generation,'observer')
+        stage.stop('stopped '+generation)
+        with self.assertRaisesRegex(ValueError,'not active'):
+            stage.run(generation,'job')
+
     def test_default_deny(self):
         stage=stage2.Stage(self.root)
         with self.assertRaises(ValueError):

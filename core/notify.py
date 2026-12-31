@@ -60,7 +60,7 @@ def public(rows,generated,ttl,allowed,*,aliases=None):
 def incidents(rows,dependencies,group=lambda key:key,adjust=lambda key,row,level:level):
     observed={}
     for key,row in rows.items():
-        if any(rows.get(rule['parent'],{}).get('status') in rule['states'] and
+        if any(key!=rule['parent'] and rows.get(rule['parent'],{}).get('status') in rule['states'] and
                any(fnmatchcase(key,p) for p in rule['children']) and
                ('reason' not in rule or row.get('reason')==rule['reason'])
                for rule in dependencies):
@@ -141,6 +141,8 @@ def cycle(folder,rows,generated,*,ttl,zone,routes,eligible,beat,clock,write,allo
             last=beats.setdefault(key,{})
             now=clock()
             period=rule['period']
+            if last.get('period')!=period:
+                last=beats[key]=dict(period=period)
             slot=date.toordinal() if period=='day' else generated//period
             valid=(eligible.get(key) is True and generated<=now<generated+ttl and
                    dt.datetime.fromtimestamp(now,tz).date()==date)

@@ -97,6 +97,14 @@ class Alerts(Cases):
         result=notify.incidents(dict(root=dict(status='critical'),child=dict(status='warning')),dep)
         self.assertEqual(list(result),['root'])
 
+    def test_wildcard_keeps_parent(self):
+        rows=dict(web=dict(status='critical'),web_child=dict(status='critical'))
+        for pattern in ('web*','*'):
+            rules=[dict(parent='web',children=[pattern],states=['critical'])]
+            incidents=notify.incidents(rows,rules)
+            self.assertEqual(list(incidents),['web'])
+            self.assertEqual(incidents['web']['level'],3)
+
     def test_ledger(self):
         ledger={}
         sent=[]
@@ -140,6 +148,20 @@ class Alerts(Cases):
         with self.assertRaises(ValueError):
             notify.cycle(self.root,{},1,ttl=20,zone='UTC',routes={},eligible={},clock=lambda:99,
                         beat=beat,write=None,allowed=[])
+
+    def test_changed_heartbeat_period(self):
+        sent=[]
+        def cycle(period,eligible=True):
+            notify.cycle(self.root,{},1800000000,ttl=30,zone='UTC',
+                         routes=dict(a=dict(period=period)),eligible={'a':eligible},
+                         clock=lambda:1800000001,beat=sent.append,write=lambda _:None,allowed=[])
+        cycle(300)
+        cycle(600,False)
+        self.assertEqual(sent,['a'])
+        for period in (600,'day',300):
+            cycle(period)
+            cycle(period)
+        self.assertEqual(sent,['a']*4)
 
     def test_reserved_names(self):
         spec=MON+b'[probes.publication]\nkind="unit"\ntarget="demo.service"\n'
@@ -374,6 +396,38 @@ class Schedule(Cases):
             repo.verify('a'*64,dict(sample,samples=[sample]))
         self.assertEqual(repo.raw.call_count,2)
 
+    def test_cleanup_retry_reuses_completed_check(self):
+        self.cfg.update(weekday=3,minute=0,cleanup=True)
+        self.inventory(['f','a'],['b'])
+        for now in (1,11,31):
+            self.assertIn('maintenance',self.engine.tick(now)['faults'])
+        self.stores['origin'].backup.return_value='c'*64
+        self.stores['other'].copy.return_value='e'*64
+        self.inventory(['c'],['e'])
+        self.assertFalse(self.engine.tick(86431)['faults'])
+        for repo in self.stores.values():
+            self.assertEqual([c.args for c in repo.raw.call_args_list],
+                             [('check','--read-data'),('prune',)])
+        self.stores['origin'].backup.return_value='d'*64
+        self.stores['other'].copy.return_value='f'*64
+        self.inventory(['d'],['f'])
+        self.assertFalse(self.engine.tick(7*86400+1)['faults'])
+        for repo in self.stores.values():
+            checks=[c.args for c in repo.raw.call_args_list if c.args[0]=='check']
+            self.assertEqual(checks,[('check','--read-data'),('check',)])
+
+    def test_new_week_during_cleanup_failure(self):
+        self.cfg.update(weekday=3,minute=0,cleanup=True)
+        self.inventory(['f','a'],['b'])
+        self.assertIn('maintenance',self.engine.tick(1)['faults'])
+        self.stores['origin'].backup.return_value='c'*64
+        self.stores['other'].copy.return_value='d'*64
+        self.inventory(['f','c'],['d'])
+        self.assertIn('maintenance',self.engine.tick(7*86400+1)['faults'])
+        for repo in self.stores.values():
+            self.assertEqual([c.args for c in repo.raw.call_args_list],
+                             [('check','--read-data'),('check',)])
+
     def test_delayed_check(self):
         self.cfg.update(weekday=3,minute=0)
         self.stores['origin'].raw.side_effect=[TimeoutError,b'']
@@ -474,6 +528,27 @@ class Schedule(Cases):
         other.snapshots.side_effect=[other.snapshots.return_value,other.snapshots.return_value[1:]]
         self.engine.cleanup(apply=True)
         self.assertEqual([r['id'] for r in self.engine.status()['points']],['a'*64])
+
+    def test_untracked_review(self):
+        self.engine.tick(1)
+        self.inventory(['f','a'],['b'])
+        before=self.engine.file.read_bytes()
+        with self.assertRaisesRegex(ValueError,'untracked point'):
+            self.engine.cleanup()
+        self.assertEqual([(r['store'],r['id']) for r in self.engine.untracked()],[('origin','f'*64)])
+        for store,snap in [('origin','f'),('origin','a'*64),('other','f'*64)]:
+            with self.assertRaises(ValueError):
+                self.engine.accept_untracked(store,confirm=snap)
+        stray=self.stores['origin'].snapshots.return_value[0]
+        for extra in (dict(hostname='foreign'),dict(tags=['unknown']),dict(original='d'*64)):
+            with patch.dict(stray,extra),self.assertRaises(ValueError):
+                self.engine.accept_untracked('origin',confirm='f'*64)
+        self.assertEqual(before,self.engine.file.read_bytes())
+        self.engine.accept_untracked('origin',confirm='f'*64)
+        self.assertFalse(self.engine.untracked())
+        self.assertEqual(self.engine.cleanup(),dict(origin=['f'*64],other=[]))
+        self.assertEqual(self.engine.status()['points'][0]['id'],'a'*64)
+        self.stores['origin'].raw.assert_not_called()
 
     def test_bad_copy_origin_does_not_release_fallback(self):
         self.fallback()

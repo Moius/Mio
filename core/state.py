@@ -1,4 +1,4 @@
-"""Small durable records and an exclusive, non-blocking local lock."""
+"""Small durable records and non-blocking file locks."""
 from contextlib import contextmanager
 import fcntl
 import json
@@ -70,15 +70,20 @@ def save(path, doc):
         Path(f.name).unlink(missing_ok=True)
 
 
-@contextmanager
 def exclusive(directory):
+    return lock(directory)
+
+
+@contextmanager
+def lock(directory, *, shared=False, filename='.lock'):
     trusted(directory, True)
-    fd = os.open(directory / '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    require(filename and '/' not in filename,'invalid lock name')
+    fd = os.open(directory / filename, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(fd)
         require(info.st_uid == os.geteuid() and stat.S_ISREG(info.st_mode)
                 and info.st_nlink == 1 and not info.st_mode & 0o077, 'unsafe lock')
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         yield
     finally:
         os.close(fd)

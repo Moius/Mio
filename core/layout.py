@@ -22,7 +22,9 @@ def validate(spec,hooks,*,monitor_interval=None):
     for key,item in spec['writers'].items():
         name(key)
         require(key not in seen,'ambiguous action')
-        fields(item,'hook','interval')
+        fields(item,'hook','interval lock_group')
+        if 'lock_group' in item:
+            name(item['lock_group'])
         action(item['hook'])
         if item.get('interval')=='monitor':
             require(monitor_interval is not None,'monitor disabled')

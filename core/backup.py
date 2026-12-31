@@ -247,14 +247,19 @@ class Engine:
     def _maintenance(self,local,now,day):
         weekly=local.weekday()==self.cfg['weekday']
         if weekly and self.s['slots'].get('.maintenance','')<day:
-            self.s.setdefault('check_due',day)
+            # A stalled cleanup must not suppress the next weekly check.
+            if self.s.get('check_due')==self.s['slots'].get('.checked') or 'check_due' not in self.s:
+                self.s['check_due']=day
         weekly='check_due' in self.s
         full=weekly and dt.date.fromisoformat(self.s['check_due']).day<=7
         def service():
-            if weekly:
+            if weekly and self.s['slots'].get('.checked')!=self.s['check_due']:
                 for repo in self.stores.values():
                     repo.identify()
                     repo.raw('check',*(['--read-data'] if full else []),consume=discard)
+                # Retain the prune request across cleanup retries, not another full read.
+                self.s['slots']['.checked']=self.s['check_due']
+                self._save()
             if self.cfg['cleanup']:
                 self._clean(True,weekly)
             self.s.pop('check_due',None)
@@ -284,6 +289,33 @@ class Engine:
             for dest,snap in row['verified'].items():
                 register(dest,snap,row['task'])
         return known,latest
+
+    def untracked(self):
+        """List repository snapshots missing from the local inventory without changing it."""
+        with exclusive(self.folder):
+            self.s=self.status()
+            known,_=self._index()
+            return [dict(store=store,id=row['id'],host=row.get('hostname'),
+                         tags=row.get('tags'),time=row.get('time'),original=row.get('original'))
+                    for store,repo in self.stores.items() for row in repo.snapshots()
+                    if oid(row['id']) not in known[store]]
+
+    def accept_untracked(self,store,*,confirm):
+        """Confirm one direct upload by full ID for retention only. Never mark a task done."""
+        with exclusive(self.folder):
+            self.s=self.status()
+            require(not self.s['running'],'interrupted work')
+            known,latest=self._index()
+            snap=oid(confirm)
+            require(store in known and snap not in known[store],'unknown store or tracked snapshot')
+            rows=[r for r in self.stores[store].snapshots() if r['id']==snap]
+            require(len(rows)==1 and rows[0].get('hostname')==self.host
+                    and not rows[0].get('original'),'unexpected snapshot')
+            tags=rows[0].get('tags')
+            require(isinstance(tags,list) and len(tags)==1 and tags[0] in latest
+                    and store in self.cfg['tasks'][tags[0]]['destinations'],'unexpected task')
+            self.s.setdefault('direct',[]).append(dict(store=store,id=snap,task=tags[0]))
+            self._save()
 
     def _inventory(self,known):
         result={}

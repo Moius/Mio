@@ -10,7 +10,7 @@ from . import debian, installer, infra, layout, stage1
 from .bindings import Local
 from .contracts import config, oid, relative
 from .sources import sha
-from .state import encode, exclusive, read, require, save, syncdir, trusted
+from .state import encode, exclusive, lock, read, require, save, syncdir, trusted
 
 
 def tools(base,packages=()):
@@ -263,11 +263,14 @@ class Stage:
             save(self.index,row)
 
     def run(self,generation,action):
-        with exclusive(self.root):
+        # Deployment changes still need exclusive access for the entire hook lifetime.
+        with lock(self.root,shared=True):
             row=self.selection()
             require(row.get('mode')=='active' and row['id']==generation and
                     read(self.grants/generation)==dict(id=generation,build=row['build']),'not active')
             self.inspect(row,deep=False)
             local=self.local(row)
             item=local.resources['rollout']['writers'][action]
-            return private(local,item['hook'],action,dict(phase='run',generation=generation))
+            group=item.get('lock_group','default')
+            with lock(self.root,filename='.writer-'+group+'.lock'):
+                return private(local,item['hook'],action,dict(phase='run',generation=generation))
