@@ -1,0 +1,26 @@
+schema = 1
+
+[files]
+"core/__init__.py" = {source="core/__init__.py", mode="0600"}
+"core/contracts.py" = {source="core/contracts.py", mode="0600"}
+"core/state.py" = {source="core/state.py", mode="0600"}
+"core/hooks.py" = {source="core/hooks.py", mode="0600"}
+"core/sources.py" = {source="core/sources.py", mode="0600"}
+"core/installer.py" = {source="core/installer.py", mode="0600"}
+"templates/identity" = {source="templates/identity.in", mode="0600", template=true}
+"core/schedule.py" = {source="core/schedule.py", mode="0600"}
+"core/infra.py" = {source="core/infra.py", mode="0600"}
+"core/release.py" = {source="core/release.py", mode="0600"}
+"core/compose.py" = {source="core/compose.py", mode="0600"}
+"core/sync.py" = {source="core/sync.py", mode="0600"}
+"core/adapters.py" = {source="core/adapters.py", mode="0600"}
+"core/bindings.py" = {source="core/bindings.py", mode="0600"}
+"core/backup.py" = {source="core/backup.py", mode="0600"}
+"core/notify.py" = {source="core/notify.py", mode="0600"}
+"core/chat.py" = {source="core/chat.py", mode="0600"}
+"core/probes.py" = {source="core/probes.py", mode="0600"}
+"core/stage1.py" = {source="core/stage1.py", mode="0600"}
+"core/debian.py" = {source="core/debian.py",mode="0600"}
+"core/layout.py" = {source="core/layout.py",mode="0600"}
+"core/stage2.py" = {source="core/stage2.py",mode="0600"}
+"core/operate.py" = {source="core/operate.py",mode="0700"}

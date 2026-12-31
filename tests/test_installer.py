@@ -1,0 +1,300 @@
+import os
+from pathlib import Path
+import subprocess as sp
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from core import contracts, installer as inst, state
+from core.sources import Source
+from test_contracts import SITE, RES, MON
+
+URL = 'https://example.org/group/framework.git'
+
+
+def git(repo, *args):
+    env = dict(PATH=os.environ['PATH'], HOME='/nonexistent', GIT_CONFIG_GLOBAL='/dev/null',
+               GIT_CONFIG_NOSYSTEM='1', GIT_ALLOW_PROTOCOL='', LC_ALL='C')
+    return sp.check_output(['git','-C',repo,'-c','user.name=Test',
+             '-c','user.email=test@example.invalid','-c','core.hooksPath=/dev/null',*args],
+             env=env,umask=0o077,stderr=sp.PIPE).decode().strip()
+
+
+def commit(repo):
+    git(repo,'add','.')
+    git(repo,'commit','-qm','fixture')
+    return git(repo,'rev-parse','HEAD')
+
+
+def pin(repo, version):
+    return f'''schema = 1
+[framework]
+repository = "{URL}"
+version = "{version}"
+object_format = "sha256"
+commit = "{git(repo,'rev-parse','HEAD')}"
+tree = "{git(repo,'rev-parse','HEAD^{tree}')}"
+[compatibility]
+config = 1
+hook = 1
+receipt = 1
+state = 1
+[runtime]
+python_minimum = "3.12"
+python_series = "3.14"
+'''
+
+
+class Pair(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.root = Path(d.name)
+        self.lib, self.dep, self.out = (self.root/n for n in ('lib','dep','dst'))
+        self.out.mkdir(mode=0o700)
+        self.live = self.out/'slots'
+        for repo in [self.lib,self.dep]:
+            repo.mkdir(mode=0o700)
+            git(repo,'init','-q','--object-format=sha256')
+        self.tpl = self.lib/'identity'
+        self.tpl.write_text('$site $framework $deployment')
+        (self.lib/'install.toml').write_text('schema=1\n[files]\n"core/id"={source="identity",mode="0600",template=true}\n')
+        self.rules = self.dep/'install.toml'
+        self.rules.write_text('schema=1\n[files]\n"assets/data"={source="value",mode="0600"}\n')
+        self.cfg = self.dep/'targets/demo'
+        self.cfg.mkdir(parents=True)
+        for key, raw in zip(inst.SITE,[SITE,RES,MON]):
+            (self.cfg/key).write_bytes(raw)
+        self.lock = self.dep/'framework.lock'
+        self.release('1')
+
+    def release(self, n):
+        self.tpl.write_text('release '+n+' $site $framework $deployment')
+        self.lib_id = commit(self.lib)
+        git(self.lib,'tag','v1.0.'+n)
+        self.lock.write_text(pin(self.lib,'v1.0.'+n))
+        (self.dep/'value').write_text('asset '+n)
+        self.dep_id = commit(self.dep)
+
+    def plan(self):
+        return inst.plan(self.lib,self.dep,self.dep_id,'demo',URL)
+
+    def two(self):
+        self.first = self.plan()
+        inst.change(self.out,self.first)
+        self.release('2')
+        self.second = self.plan()
+        inst.change(self.out,self.second)
+
+    def test_revision_and_rollback(self):
+        self.two()
+        self.assertEqual(inst.change(self.out,self.second),'unchanged')
+        self.assertEqual(inst.change(self.out),'restored')
+        self.assertEqual(inst.inspect(self.live),dict(current=self.first[0],previous=self.second[0]))
+        self.assertEqual((self.live/'current/assets/data').read_text(),'asset 1')
+        self.assertEqual((self.live/'current/core/id').read_bytes(), self.first[1]['core/id'])
+        inst.change(self.out)
+        inst.verify(self.live/'current',self.second[0])
+
+    def test_clean_tree(self):
+        inst.change(self.out,self.plan())
+        self.rules.write_text('schema=1\n[files]\n')
+        self.dep_id = commit(self.dep)
+        inst.change(self.out,self.plan())
+        self.assertFalse((self.live/'current/assets/data').exists())
+        self.assertTrue((self.live/'previous/assets/data').exists())
+
+    def test_immutable(self):
+        expected = self.plan()
+        self.tpl.write_text('modified')
+        self.lock.unlink()
+        self.assertEqual(self.plan(),expected)
+
+    def test_wrong_repository(self):
+        with self.assertRaisesRegex(ValueError,'repository'):
+            inst.plan(self.lib,self.dep,self.dep_id,'demo',URL+'x')
+
+    def test_sha1(self):
+        repo = self.root/'unsupported'
+        repo.mkdir(mode=0o700)
+        git(repo,'init','-q','--object-format=sha1')
+        with self.assertRaisesRegex(ValueError,'SHA-256'):
+            Source(repo,'0'*64)
+
+    def test_bad_lock(self):
+        raw = self.lock.read_text()
+        for a,b in [('sha256','sha1'),(self.lib_id,'aa'),('hook = 1','hook = true'),
+                    ('config = 1','config = 2'), ('v1.0.1','main'),('3.12','3.11'),
+                    ('example.org','user@example.org')]:
+            with self.subTest(field=a), self.assertRaises(ValueError):
+                contracts.lock(raw.replace(a,b).encode())
+
+    def test_wrong_tree(self):
+        self.lock.write_text(self.lock.read_text().replace(git(self.lib,'rev-parse','HEAD^{tree}'),'f'*64))
+        self.dep_id = commit(self.dep)
+        with self.assertRaisesRegex(ValueError,'lock drift'):
+            self.plan()
+
+    def test_moved_version(self):
+        self.tpl.write_text('replacement')
+        commit(self.lib)
+        git(self.lib,'tag','-f','v1.0.1')
+        with self.assertRaisesRegex(ValueError,'lock drift'):
+            self.plan()
+
+    def test_invalid_targets(self):
+        rules = self.rules.read_text()
+        for dest in ['core/new', 'site/other', 'assets/../escape','/absolute','assets//dup']:
+            self.rules.write_text(rules.replace('assets/data',dest))
+            self.dep_id = commit(self.dep)
+            with self.assertRaises(ValueError):
+                self.plan()
+
+    def test_template(self):
+        self.tpl.write_text('${unknown}')
+        commit(self.lib)
+        git(self.lib,'tag','v1.2.3')
+        self.lock.write_text(pin(self.lib,'v1.2.3'))
+        self.dep_id = commit(self.dep)
+        with self.assertRaisesRegex(ValueError,'template'):
+            self.plan()
+
+    def test_git_link(self):
+        path = self.dep/'value'
+        path.unlink()
+        path.symlink_to('framework.lock')
+        self.dep_id = commit(self.dep)
+        with self.assertRaises(ValueError):
+            self.plan()
+
+    def test_drift(self):
+        self.two()
+        current = self.live/'current'
+        dest = current/'assets/data'
+        for operation, undo in [
+            (lambda:dest.chmod(0o644), lambda:dest.chmod(0o600)),
+            (lambda:os.link(dest,self.root/'extra'),lambda:(self.root/'extra').unlink()),
+            (lambda:(current/'tmp').touch(),lambda:(current/'tmp').unlink()),
+            (lambda:(current/'tmp').symlink_to('missing'),lambda:(current/'tmp').unlink()),
+            (lambda:dest.write_text('bad'),lambda:dest.write_text('asset 2'))]:
+            operation()
+            with self.assertRaises(ValueError):
+                inst.change(self.out)
+            undo()
+        inst.verify(current,self.second[0])
+        (self.live/'previous/assets/data').write_text('damaged')
+        with self.assertRaises(ValueError):
+            inst.change(self.out)
+
+    def test_unfinished(self):
+        self.two()
+        folder = self.out/'pending'
+        folder.mkdir(mode=0o700)
+        for obj in [dict(pending=[{}]),dict(inflight='x'),dict(delivery=True),dict(schema=3)]:
+            state.save(folder/'record.json',obj)
+            with self.assertRaises(ValueError):
+                inst.change(self.out)
+        state.save(folder/'record.json',dict(confirmed={'schema':2},pending=[]))
+        with self.assertRaisesRegex(ValueError,'incompatible'):
+            inst.guard(self.out,1)
+        self.assertEqual(inst.change(self.out),'restored')
+
+    def test_interruption(self):
+        self.two()
+        self.release('3')
+        with patch.object(inst,'exchange',side_effect=OSError('before switch')):
+            with self.assertRaises(OSError):
+                inst.change(self.out,self.plan())
+        self.assertEqual(inst.inspect(self.live)['current'],self.second[0])
+        original = inst.inspect
+        def fail_activated(folder):
+            found = original(folder)
+            if folder == self.live and found['current']['sources']['deployment']['commit']==self.dep_id:
+                raise ValueError('injected')
+            return found
+        with patch.object(inst,'inspect',fail_activated):
+            with self.assertRaisesRegex(ValueError,'injected'):
+                inst.change(self.out,self.plan())
+        self.assertEqual(original(self.live),dict(current=self.second[0],previous=self.first[0]))
+
+    def test_lock(self):
+        with state.exclusive(self.out), self.assertRaises(BlockingIOError):
+            inst.change(self.out,self.plan())
+
+    def test_no_previous(self):
+        inst.change(self.out,self.plan())
+        with self.assertRaisesRegex(ValueError,'no verified'):
+            inst.change(self.out)
+
+    def test_unsafe_root(self):
+        link = self.root/'link'
+        link.symlink_to(self.out)
+        with self.assertRaises(ValueError):
+            inst.change(link,self.plan())
+        self.assertFalse(self.live.exists())
+
+    def test_incompatible_rollback(self):
+        older = self.plan()
+        older[0]['max_record_schema'] = 1
+        inst.change(self.out, older)
+        self.release('2')
+        current = self.plan()
+        inst.change(self.out,current)
+        for group in ('runtime','pending'):
+            path = self.out/group
+            path.mkdir(mode=0o700)
+            state.save(path/'state.json',{'nested':[{'schema':2}]})
+            with self.assertRaisesRegex(ValueError,'incompatible'):
+                inst.change(self.out)
+            inst.verify(self.live/'current',current[0])
+            (path/'state.json').unlink()
+
+    def test_process_exit(self):
+        self.two()
+        self.release('3')
+        candidate = self.plan()
+        original = inst.exchange
+        for after in (False,True):
+            def stop(a,b):
+                if after:
+                    original(a,b)
+                os._exit(70)
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    with patch.object(inst,'exchange',stop):
+                        inst.change(self.out,candidate)
+                finally:
+                    os._exit(71)
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid,0)[1]),70)
+            self.assertEqual(inst.inspect(self.live),dict(
+                current=candidate[0] if after else self.second[0],
+                previous=self.second[0] if after else self.first[0]))
+        self.assertEqual(inst.change(self.out),'restored')
+        inst.verify(self.live/'current',self.second[0])
+
+    def test_wrong_site(self):
+        candidate = self.plan()
+        inst.change(self.out,candidate)
+        candidate[0]['site'] = 'another'
+        with self.assertRaisesRegex(ValueError,'site'):
+            inst.change(self.out,candidate)
+
+    def test_delivery_scope(self):
+        self.two()
+        folder=self.out/'runtime'/'metrics'
+        folder.parent.mkdir(mode=0o700)
+        folder.mkdir(mode=0o700)
+        state.save(folder/'state.json',dict(delivery={'last':23},history=[{'pending':3}]))
+        self.assertEqual(inst.change(self.out),'restored')
+        state.save(folder/'state.json',dict(active={'schema':2},delivery={'schema':1},inflight=None))
+        with self.assertRaisesRegex(ValueError,'unfinished'):
+            inst.change(self.out)
+
+    def test_framework_status(self):
+        from core.infra import framework
+        self.two()
+        self.assertEqual(framework(self.out,self.second[0]),dict(self.second[0]['sources']['framework'],version='v1.0.2'))
+        with self.assertRaises(ValueError):
+            framework(self.out,self.second[0],rollback=True)
+        self.assertEqual(framework(self.out,rollback=True),dict(self.first[0]['sources']['framework'],version='v1.0.1'))
