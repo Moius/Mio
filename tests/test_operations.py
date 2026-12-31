@@ -92,6 +92,18 @@ class Plan(Cases):
 
 
 class Alerts(Cases):
+    def test_original_keys_are_explicit_and_filtered(self):
+        rows={'a.b':dict(status='warning',n=3,x=float('nan'),y=float('inf'),z='private',extra=4),
+              'hidden':dict(status='ok')}
+        args=(rows,1,30,['n','x','y','z'])
+        self.assertEqual(notify.public(*args)['checks'],{})
+        selected=notify.public(*args,original_keys=['a.b'])
+        self.assertEqual(selected['checks'],{'a.b':dict(status='warning',n=3)})
+        for bad in (dict(original_keys='a.b'),dict(original_keys=['.bad']),
+                    dict(original_keys=['a.b'],aliases={'a.b':'name'})):
+            with self.assertRaises(ValueError):
+                notify.public(*args,**bad)
+
     def test_suppression(self):
         dep=[dict(parent='root',children=['child*'],states=['critical'])]
         result=notify.incidents(dict(root=dict(status='critical'),child=dict(status='warning')),dep)
@@ -455,6 +467,55 @@ class Schedule(Cases):
             self.assertEqual([c.args for c in repo.raw.call_args_list],
                              [('check','--read-data'),('check',)])
 
+    def maintenance_at(self,day,time='04:30',deliver=False):
+        from datetime import datetime
+        self.cfg.update(tasks={},weekday=6,minute=270)
+        engine=backup.Engine(self.root,'fixture','Asia/Shanghai',self.cfg,self.stores,None)
+        return engine.tick(datetime.fromisoformat(day+'T'+time+':00+08:00').timestamp(),
+                           deliver_only=deliver)
+
+    def test_missed_monthly_read(self):
+        for day in ('2027-01-02','2027-01-04','2027-01-05','2027-01-10',
+                    '2027-02-01','2027-02-08','2027-02-08'):
+            self.maintenance_at(day,'04:29')
+            self.maintenance_at(day,deliver=True)
+            self.maintenance_at(day)
+        for repo in self.stores.values():
+            self.assertEqual([c.args for c in repo.raw.call_args_list],
+                             [('check','--read-data'),('check',),('check','--read-data')])
+
+    def test_late_monthly_retry(self):
+        first,last=self.stores.values()
+        last.raw.side_effect=[TimeoutError,b'',b'']
+        self.assertIn('maintenance',self.maintenance_at('2027-01-12')['faults'])
+        self.assertFalse(self.maintenance_at('2027-01-13')['faults'])
+        self.maintenance_at('2027-01-17')
+        self.assertEqual([c.args for c in first.raw.call_args_list],[('check','--read-data'),('check',)])
+        self.assertEqual([c.args for c in last.raw.call_args_list],[('check','--read-data')]*2+[('check',)])
+
+    def test_interrupted_catch_up_across_months(self):
+        first,last=self.stores.values()
+        last.raw.side_effect=[SystemExit,b'']
+        with self.assertRaises(SystemExit):
+            self.maintenance_at('2027-01-31')
+        state=self.maintenance_at('2027-02-08')
+        self.assertEqual(state['slots']['.full'],'2027-02-07')
+        self.assertFalse(state['faults'])
+        self.maintenance_at('2027-02-09')
+        for repo in first,last:
+            self.assertEqual([c.args for c in repo.raw.call_args_list],[('check','--read-data')]*2)
+
+    def test_no_repetition_after_legacy_first_slot(self):
+        self.maintenance_at('2027-01-03')
+        doc=self.engine.status()
+        doc['slots'].pop('.full',None)
+        state.save(self.engine.file,doc)
+        self.maintenance_at('2027-01-04')
+        self.maintenance_at('2027-01-10')
+        self.maintenance_at('2027-01-11')
+        for repo in self.stores.values():
+            self.assertEqual([c.args for c in repo.raw.call_args_list],[('check','--read-data'),('check',)])
+
     def test_delayed_check(self):
         self.cfg.update(weekday=3,minute=0)
         self.stores['origin'].raw.side_effect=[TimeoutError,b'']
@@ -498,6 +559,46 @@ class Schedule(Cases):
         self.stores['other'].backup.return_value='d'*64
         self.assertTrue(self.engine.tick(1)['fallback'])
         self.inventory(['a'],['d','b'])
+
+    def test_external_retention(self):
+        self.fallback()
+        pending=self.engine.status()['fallback']
+        points=self.engine.tick(11)['points']
+        original=state.encode([points,pending])
+        before={p.name:p.read_bytes() for p in self.root.iterdir()}
+        self.cfg['cleanup']=True
+        def retain(**kw):
+            return backup.retain(self.root,'fixture','UTC',self.cfg,self.stores,points,
+                                 fallback=pending,**kw)
+        repo=self.stores['other']
+        with state.exclusive(self.root):
+            self.assertEqual(retain()['plan'],dict(origin=[],other=['d'*64]))
+            for options in (dict(apply=True),dict(approve=lambda p:True),
+                            dict(apply=True,approve=lambda p:1)):
+                with self.assertRaises(ValueError):
+                    retain(**options)
+            repo.raw.assert_not_called()
+            self.inventory(['a'],['b'])
+            approve=Mock(return_value=True)
+            with self.assertRaisesRegex(ValueError,'missing direct'):
+                retain(apply=True,approve=approve)
+            approve.assert_not_called()
+            self.inventory(['a'],['d','b'])
+            with self.assertRaisesRegex(ValueError,'retention drift'):
+                retain(apply=True,approve=approve)
+            repo.raw.reset_mock()
+            rows=repo.snapshots.return_value
+            repo.snapshots.side_effect=[rows,rows,rows[1:]]
+            def allow(plan):
+                repo.raw.assert_not_called()
+                self.assertEqual(plan,dict(origin=(),other=('d'*64,)))
+                plan.clear()
+                return True
+            result=retain(apply=True,approve=allow)
+            repo.raw.assert_called_once_with('forget','d'*64,consume=backup.discard)
+        self.assertEqual(result,dict(plan=dict(origin=[],other=['d'*64]),points=points,direct=[]))
+        self.assertEqual(state.encode([points,pending]),original)
+        self.assertEqual({p.name:p.read_bytes() for p in self.root.iterdir()},before)
 
     def test_confirm_then_retain(self):
         self.fallback()

@@ -29,6 +29,15 @@ class Setup(unittest.TestCase):
         with patch.object(debian,'verify',return_value=(sha(data),len(data))):
             return debian.repository(self.root,self.facts,self.inputs)
 
+    def test_dotted_layout(self):
+        def render(part):
+            prefix=Path('/opt')/part
+            return layout.render(self.spec,prefix,'a'*64,prefix/'bin/python3.14')
+        self.assertTrue(render('review.test'))
+        for part in ('.review','review.test/.hidden'):
+            with self.assertRaises(ValueError):
+                render(part)
+
     def test_suites(self):
         for version,suite in debian.SUITES.items():
             self.facts['os']['VERSION_ID']=version
@@ -79,7 +88,8 @@ class Setup(unittest.TestCase):
             self.verify()
 
     def test_render(self):
-        files=layout.render(self.spec,self.root,'a'*64,self.root/'python')
+        prefix=Path('/opt/review.test')
+        files=layout.render(self.spec,prefix,'a'*64,prefix/'python')
         for path,(_,body) in files.items():
             if path.endswith(('.timer','.service')):
                 self.assertIn(b'ConditionPathExists=',body)
@@ -91,7 +101,8 @@ class Setup(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'monitor disabled'):
             layout.validate(self.spec,dict(a=dict(kind='action')))
         layout.validate(self.spec,dict(a=dict(kind='action')),monitor_interval=90)
-        files=layout.render(self.spec,self.root,'a'*64,self.root/'python')
+        prefix=Path('/opt/review.test')
+        files=layout.render(self.spec,prefix,'a'*64,prefix/'python')
         self.assertIn(b'OnUnitInactiveSec=90',files['etc/systemd/system/demo-job.timer'][1])
 
     def test_diagnostics(self):

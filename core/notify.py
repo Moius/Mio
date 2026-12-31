@@ -37,9 +37,13 @@ def publish(path,doc,gid):
             os.unlink(f.name)
 
 
-def public(rows,generated,ttl,allowed,*,aliases=None):
+def public(rows,generated,ttl,allowed,*,aliases=None,original_keys=None):
     """Only explicitly named checks leave the private view."""
-    names=validate_aliases({} if aliases is None else aliases)
+    if original_keys is None:
+        names=validate_aliases({} if aliases is None else aliases)
+    else:
+        require(aliases is None and type(original_keys) in (list,tuple,set),'select one public key map')
+        names={matches(k,r'[A-Za-z0-9][A-Za-z0-9_.-]{0,80}'):k for k in original_keys}
     integer(ttl,1,3600)
     integer(generated,0,2**63-1)
     result={}

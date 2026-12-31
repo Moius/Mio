@@ -139,6 +139,28 @@ class Runner(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.launch(b'#!/bin/sh\nsleep 30\n')
 
+    def test_safe_operation_diagnostics(self):
+        import runpy
+        import sys
+        from core.stage2 import Stage
+        self.spec['timeout_seconds']=1
+        def cli():
+            args=['operate',str(self.root),'private','run','private']
+            with patch.object(sys,'path',sys.path.copy()),patch.object(sys,'argv',args), \
+                    self.assertRaises(SystemExit) as exc:
+                runpy.run_module('core.operate',run_name='__main__')
+            return str(exc.exception)
+        for line,expected in [('sleep 30','hook execution timeout'),('exit 23','hook execution exit 23'),
+                              ('echo private','hook receipt invalid'),('head -c 70000 /dev/zero','hook receipt invalid')]:
+            with self.subTest(case=line),patch.object(Stage,'run',side_effect=lambda *_:
+                    self.launch(('#!/bin/sh\necho private >&2\n'+line).encode())):
+                self.assertEqual(cli(),expected)
+        with patch.object(Stage,'run',side_effect=lambda *_:self.launch(echo().replace(b'"ok"',b'"blocked"'))):
+            self.assertEqual(cli(),'hook receipt declined')
+        for error in (ValueError('private'),hooks.HookFailure('hook execution exit 1 private')):
+            with patch.object(Stage,'run',side_effect=error):
+                self.assertEqual(cli(),'Operation denied or failed')
+
     def test_real_capacity(self):
         self.spec['network'] = False
         if hooks.available():

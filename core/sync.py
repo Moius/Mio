@@ -1,10 +1,10 @@
 """One ordered queue per resource. Retry lost replies without rewriting history."""
 import os
 from pathlib import Path
-import shutil
 import subprocess as sp
 import tempfile
 
+from .sources import git_binary
 from .contracts import fields, name, oid, relative
 from .state import decode, encode, exclusive, read, require, save, trusted
 
@@ -82,12 +82,12 @@ class Queue:
 
 class Git:
     """Compare and swap a single tracked JSON file in a local bare SHA-256 repository."""
-    def __init__(self, folder, branch, directory, author, email):
+    def __init__(self, folder, branch, directory, author, email, *, binary=None):
         self.path=folder.resolve(strict=True)
         trusted(self.path,True)
         self.ref='refs/heads/'+relative(branch)
         self.directory=relative(directory)
-        self.binary=shutil.which('git')
+        self.binary=git_binary(binary)
         self.env=dict(PATH='/usr/bin:/bin',GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',
                       GIT_NO_LAZY_FETCH='1',GIT_ALLOW_PROTOCOL='',GIT_TERMINAL_PROMPT='0',
                       GIT_AUTHOR_NAME=author,GIT_COMMITTER_NAME=author,

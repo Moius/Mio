@@ -1,6 +1,7 @@
 """Read selected immutable objects from two local repositories. Never fetch."""
 import hashlib
 import io
+import os
 import shutil
 from pathlib import Path
 import subprocess
@@ -14,13 +15,20 @@ def sha(blob):
     return hashlib.sha256(blob).hexdigest()
 
 
+def git_binary(binary=None):
+    value = shutil.which('git') if binary is None else binary
+    require(isinstance(value, (str, Path)) and Path(value).is_absolute()
+            and Path(value).is_file() and os.access(value, os.X_OK),
+            'absolute executable Git binary required')
+    return str(value)
+
+
 class Source:
-    def __init__(self, path, commit):
+    def __init__(self, path, commit, *, binary=None):
         self.path = Path(path).resolve(strict=True)
         trusted(self.path, True)
         trusted(self.path / '.git', True)
-        self.binary = shutil.which('git')
-        require(self.binary and Path(self.binary).is_absolute(), 'absolute Git binary required')
+        self.binary = git_binary(binary)
         self.commit = oid(commit)
         require(self.git('rev-parse', '--show-object-format') == b'sha256', 'expected SHA-256')
         require(self.git('rev-parse', '--verify', commit+'^{commit}').decode() == commit,

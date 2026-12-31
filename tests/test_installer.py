@@ -200,6 +200,25 @@ class Pair(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'SHA-256'):
             Source(repo,'0'*64)
 
+    def test_managed_git(self):
+        import shutil
+        from core.sync import Git
+        binary=shutil.which('git')
+        bare=self.root/'bare'
+        bare.mkdir(mode=0o700)
+        git(bare,'init','--bare','--object-format=sha256')
+        for cls,args in [(Git,(bare,'main','records','T','t@example.org')),(Source,(self.lib,self.lib_id))]:
+            with patch.dict(os.environ,PATH=''):
+                with self.assertRaisesRegex(ValueError,'Git'):
+                    cls(*args)
+                for bad in ['git',str(self.tpl),self.root]:
+                    with self.assertRaisesRegex(ValueError,'Git'):
+                        cls(*args,binary=bad)
+                obj=cls(*args,binary=Path(binary))
+                self.assertEqual(obj.git('rev-parse','--show-object-format'),b'sha256')
+                with self.assertRaises(ValueError):
+                    obj.git('ls-remote',bare.as_uri())
+
     def test_bad_lock(self):
         raw = self.lock.read_text()
         for a,b in [('sha256','sha1'),(self.lib_id,'aa'),('hook = 1','hook = true'),

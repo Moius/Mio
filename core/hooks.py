@@ -17,6 +17,20 @@ MAX = 65536
 NS = ['/usr/bin/unshare', '-n', '--']
 
 
+class ProcessExit(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__('process exit %d' % code)
+
+
+class HookFailure(ValueError):
+    """Only fixed messages and numerical exit codes may cross the CLI boundary."""
+
+
+class HookTimeout(TimeoutError):
+    pass
+
+
 def available():
     try:
         return sp.run(NS + ['/usr/bin/true'], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
@@ -37,7 +51,7 @@ def receipt(raw, request_id, operation):
     result = doc['result']
     require(type(result) is dict, 'invalid result')
     if doc['status'] in ('blocked', 'error'):
-        raise ValueError('hook declined')
+        raise HookFailure('hook receipt declined')
     if operation == 'build':
         fields(result, 'artifact evidence')
         artifact = result['artifact']
@@ -90,7 +104,8 @@ def stream(command, work, env, inp, timeout, consume):
                 code = child.wait(timeout=max(0, end-time.monotonic()))
             except sp.TimeoutExpired:
                 raise TimeoutError('process deadline') from None
-            require(code == 0, 'process failed')
+            if code:
+                raise ProcessExit(code)
         finally:
             if child.returncode is None:
                 try:
@@ -102,7 +117,8 @@ def stream(command, work, env, inp, timeout, consume):
 def exchange(command, work, data, timeout):
     out = bytearray()
     def consume(block):
-        require(len(out)+len(block) <= MAX, 'large reply')
+        if len(out)+len(block) > MAX:
+            raise HookFailure('hook receipt invalid')
         out.extend(block)
     with tempfile.TemporaryFile(dir=work) as inp:
         inp.write(data)
@@ -139,5 +155,17 @@ def invoke(root, spec, digest, resource, work, context):
     require(len(data) <= MAX, 'large request')
     if spec.get('interpreter')=='python':
         prefix=[*prefix, sys.executable, '-IBS']
-    raw = exchange([*prefix, str(target)], work, data, spec['timeout_seconds'])
-    return receipt(raw, rid, spec['kind'])
+    try:
+        raw = exchange([*prefix, str(target)], work, data, spec['timeout_seconds'])
+    except TimeoutError:
+        raise HookTimeout('hook execution timeout') from None
+    except ProcessExit as error:
+        raise HookFailure('hook execution exit %d' % error.code) from None
+    except OSError:
+        raise HookFailure('hook execution I/O failure') from None
+    try:
+        return receipt(raw, rid, spec['kind'])
+    except HookFailure:
+        raise
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+        raise HookFailure('hook receipt invalid') from None

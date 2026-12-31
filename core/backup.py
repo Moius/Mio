@@ -1,10 +1,12 @@
 """One timer entry, one lease, immutable snapshot IDs and verified delivery receipts."""
+from copy import deepcopy
 import datetime as dt
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess as sp
+import tempfile
 from zoneinfo import ZoneInfo
 from .hooks import stream
 from .contracts import fields, integer, name, oid, relative
@@ -245,10 +247,20 @@ class Engine:
             return self.s
 
     def _maintenance(self,local,now,day):
-        weekly=local.weekday()==self.cfg['weekday']
-        if weekly and self.s['slots'].get('.maintenance','')<day:
-            # A stalled cleanup must not suppress the next weekly check.
-            if self.s.get('check_due')==self.s['slots'].get('.checked') or 'check_due' not in self.s:
+        slots=self.s['slots']
+        first=local.date().replace(day=1)
+        first+=dt.timedelta(days=(self.cfg['weekday']-first.weekday())%7)
+        monthly=first.isoformat()
+        # A previous release may have acknowledged the first weekly slot before
+        # the monthly receipt existed. Preserve that proof across later checks.
+        if slots.get('.checked')==monthly:
+            slots['.full']=monthly
+        if day>=monthly and slots.get('.full','')<monthly:
+            # One current-month read also covers a missed ordinary check. Keep
+            # this slot stable while individual repositories finish on retries.
+            self.s['check_due']=monthly
+        elif local.weekday()==self.cfg['weekday'] and slots.get('.maintenance','')<day:
+            if self.s.get('check_due')==slots.get('.checked') or 'check_due' not in self.s:
                 self.s['check_due']=day
         weekly='check_due' in self.s
         full=weekly and dt.date.fromisoformat(self.s['check_due']).day<=7
@@ -263,7 +275,9 @@ class Engine:
                     self.s['slots'][slot]=self.s['check_due']
                     self._save()
                 # Retain the prune request across cleanup retries, not another full read.
-                self.s['slots']['.checked']=self.s['check_due']
+                slots['.checked']=self.s['check_due']
+                if full:
+                    slots['.full']=self.s['check_due']
                 self._save()
             if self.cfg['cleanup']:
                 self._clean(True,weekly)
@@ -373,7 +387,7 @@ class Engine:
                     repo.raw('check',consume=discard)
             return self._clean(apply,prune)
 
-    def _clean(self,apply,prune):
+    def _clean(self,apply,prune,*,approve=None):
         require(not apply or self.cfg['cleanup'] is True,'cleanup disabled')
         require(not self.s.get('fallback') and not set(self.s['faults'])-{'maintenance'},'unresolved jobs')
         known,latest=self._index()
@@ -395,6 +409,9 @@ class Engine:
                 drop.extend(sorted(remove))
             require(self.admit(store,None,0),'admission')
             plans[store]=drop
+        if approve is not None:
+            # The caller may journal the complete validated plan, never modify it.
+            require(approve({k:tuple(v) for k,v in plans.items()}) is True,'retention declined')
         for store,ids in plans.items():
             repo=self.stores[store]
             repo.identify()
@@ -413,3 +430,25 @@ class Engine:
                 self.s['direct']=[r for r in self.s['direct'] if r['id'] in remaining[r['store']]]
             self._save()
         return plans
+
+
+def retain(folder,host,zone,cfg,stores,points,*,fallback=(),admit=None,apply=False,approve=None):
+    """Project ordered receipts under the caller's existing lease, without touching its index.
+
+    A write requires explicit approval of all stores' IDs before the first forget.
+    Return the plan and the surviving receipts only after verifying the inventory.
+    The caller owns durable acknowledgements and recovery of interrupted writes.
+    """
+    trusted(folder,True)
+    require(type(apply) is bool and (callable(approve) if apply else approve is None),
+            'explicit retention approval required for writes only')
+    with tempfile.TemporaryDirectory(dir=folder) as work:
+        job=Engine(Path(work),host,zone,cfg,stores,None,admit=admit)
+        job.s=job.status()
+        job.s['points']=deepcopy(list(points))
+        pending=deepcopy(list(fallback))
+        if pending:
+            job.s['fallback']=pending
+            job._reconcile()
+        plan=job._clean(apply,False,approve=approve)
+        return dict(plan=plan,points=job.s['points'],direct=job.s.get('direct',[]))
