@@ -148,6 +148,8 @@ class Release:
             require(doc['delivery'] is None and doc['inflight'] is None,'finish prior work')
             before=doc['active']
             old=before['current']
+            if candidate is not None and hasattr(self.host,'validate_image'):
+                self.host.validate_image(candidate)
             self.host.verify(old)
             if candidate is not None and self.rules.identity(old)==self.rules.identity(candidate):
                 return before

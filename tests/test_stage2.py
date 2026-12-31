@@ -86,6 +86,24 @@ class Setup(unittest.TestCase):
         self.assertIn(b'run job',files['etc/systemd/system/demo-job.service'][1])
         self.assertEqual(files['usr/bin/demo'][0],0o755)
 
+    def test_monitor_interval(self):
+        self.spec['writers']['job']['interval']='monitor'
+        with self.assertRaisesRegex(ValueError,'monitor disabled'):
+            layout.validate(self.spec,dict(a=dict(kind='action')))
+        layout.validate(self.spec,dict(a=dict(kind='action')),monitor_interval=90)
+        files=layout.render(self.spec,self.root,'a'*64,self.root/'python')
+        self.assertIn(b'OnUnitInactiveSec=90',files['etc/systemd/system/demo-job.timer'][1])
+
+    def test_diagnostics(self):
+        import runpy
+        import sys
+        with patch.object(sys,'path',sys.path.copy()):
+            cli=runpy.run_path(str(Path(__file__).resolve().parents[1]/'bootstrap/stage2.py'))
+        explain=cli['diagnostic']
+        self.assertEqual(explain(ValueError('not quiescent')),'not quiescent')
+        for error in [ValueError('hidden value'),OSError('hidden path')]:
+            self.assertNotIn('hidden',explain(error))
+
     def test_bindings(self):
         hooks={'a':dict(kind='action')}
         layout.validate(self.spec,hooks)

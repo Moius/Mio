@@ -86,6 +86,47 @@ class Pair(unittest.TestCase):
         self.second = self.plan()
         inst.change(self.out,self.second)
 
+    def test_staged_handoff(self):
+        from core import stage1,stage2
+        stage=stage2.Stage(self.out)
+        facts=dict(tools=dict(git='ok',python='ok'),mounts={},interfaces={})
+        plan=stage1.preview('restore',stage1.inputs(self.cfg),facts)
+        def prepare(**options):
+            return stage.prepare(self.plan(),plan,facts,self.root,**options)
+        def interrupt(point):
+            if point=='before-select':
+                raise SystemExit
+        pins=dict(python=dict(archive='a'*64))
+        with patch.object(stage2,'inventory',return_value=pins), \
+             patch.object(stage2.infra.Tool,'verify'),patch.object(stage2.infra.Tool,'install') as install:
+            first=prepare()
+            self.release('2')
+            with self.assertRaises(SystemExit):
+                prepare(inject=interrupt)
+            self.assertEqual(stage.status()['selection']['id'],first)
+            second=prepare()
+            nonce=stage.selection()['nonce']
+            ticket='takeover '+second+' '+nonce
+            with self.assertRaisesRegex(ValueError,'handoff denied'):
+                stage.takeover(ticket,old_stopped=False,ready=lambda _:True)
+            stage.takeover(ticket,old_stopped=True,ready=lambda _:True)
+            self.assertEqual(stage.status()['effective'],'active')
+            packages=[('restic',self.lock,'1.0.0',stage2.infra.digest(self.lock))]
+            with self.assertRaisesRegex(ValueError,'not quiescent'):
+                prepare(packages=packages)
+            with self.assertRaisesRegex(ValueError,'blocked'):
+                stage.rollback()
+            stage.stop('stopped '+second)
+            with state.exclusive(self.out),self.assertRaises(BlockingIOError):
+                prepare(packages=packages)
+            with self.assertRaisesRegex(ValueError,'receipt'):
+                prepare(packages=packages,source=self.lock)
+            install.assert_not_called()
+            self.assertEqual(stage.rollback(),first)
+            self.assertEqual(stage.status()['effective'],'prepare')
+            prepare(packages=packages)
+            install.assert_called_once_with(*packages[0][1:])
+
     def test_revision_and_rollback(self):
         self.two()
         self.assertEqual(inst.change(self.out,self.second),'unchanged')

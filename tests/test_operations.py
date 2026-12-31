@@ -42,6 +42,14 @@ class Plan(Cases):
         keys={x['field'] for x in doc['differences']}
         self.assertTrue({'interface','architecture','mount /','available tcp4/80'}<=keys)
 
+    def test_canonical_addresses_and_ports(self):
+        self.facts['interfaces']={'adapter':dict(ipv6=['2001:db8::1'])}
+        self.settings['site.toml']+=b'\n[host]\nipv6=["2001:0db8:0:0:0:0:0:1"]\nports=["tcp4/00080"]\n'
+        doc=stage1.preview('expand',self.settings,self.facts)
+        fields={row['field'] for row in doc['differences']}
+        self.assertIn('available tcp4/80',fields)
+        self.assertNotIn('ipv6',fields)
+
     def test_resume(self):
         plan=stage1.preview('restore',self.settings,self.facts)
         self.assertIn('confirm-single-writer',plan['steps'])
@@ -133,6 +141,19 @@ class Alerts(Cases):
             notify.cycle(self.root,{},1,ttl=20,zone='UTC',routes={},eligible={},clock=lambda:99,
                         beat=beat,write=None,allowed=[])
 
+    def test_reserved_names(self):
+        spec=MON+b'[probes.publication]\nkind="unit"\ntarget="demo.service"\n'
+        with self.assertRaisesRegex(ValueError,'reserved'):
+            contracts.config(SITE.replace(b'monitor=false',b'monitor=true'),RES,spec)
+        effect=Mock()
+        for key in ('publication','heartbeat.a'):
+            with self.assertRaisesRegex(ValueError,'reserved'):
+                notify.cycle(self.root,{key:dict(status='critical')},1,ttl=30,zone='UTC',
+                             routes=dict(a=dict(period=30)),eligible={'a':True},
+                             clock=lambda:1,beat=effect,write=effect,send=effect,allowed=[])
+        effect.assert_not_called()
+        self.assertFalse((self.root/'delivery.json').exists())
+
     def test_heartbeat_transport(self):
         with patch.object(notify.http.client,'HTTPSConnection') as conn:
             reply=conn.return_value.getresponse.return_value
@@ -168,6 +189,13 @@ class Alerts(Cases):
         self.assertEqual(check('/a',2),'critical')
         result=probes.sample({'x':spec},1,None,get=Mock(side_effect=OSError))
         self.assertEqual(result['x']['status'],'critical')
+
+    def test_missing_mount(self):
+        spec=dict(kind='host',mount=str(self.root),thresholds=[80,90])
+        with patch.object(probes.os,'statvfs') as stat:
+            row=probes.sample({'disk':spec},1,None)['disk']
+        self.assertEqual(row,dict(status='critical',reason='mount',at=1))
+        stat.assert_not_called()
 
     def test_docker(self):
         for value,level in [('healthy','ok'),('starting','warning'),('unhealthy','critical')]:
@@ -268,9 +296,78 @@ class Schedule(Cases):
         self.assertFalse(self.engine.tick(2,deliver_only=True)['faults'])
         self.assertEqual(self.stores['origin'].backup.call_count,1)
 
+    def test_durable_success(self):
+        for phase in ('collect','copy'):
+            with self.subTest(phase=phase):
+                engine=self.engine
+                save=engine._save
+                def cut():
+                    save()
+                    s=engine.s
+                    if s['slots'] and (phase=='collect' or s['points'][0]['sent']):
+                        raise SystemExit
+                with patch.object(engine,'_save',cut),self.assertRaises(SystemExit):
+                    engine.tick(1)
+                self.assertIsNone(engine.status()['running'])
+                self.assertFalse(engine.tick(2)['faults'])
+                self.inventory(['a'],['b'])
+                self.assertEqual(engine.cleanup(),dict(origin=[],other=[]))
+                engine.file.unlink()
+
+    def test_unknown_schedule(self):
+        row=dict(self.engine.status(),schema=2)
+        state.save(self.engine.file,row)
+        with self.assertRaisesRegex(ValueError,'review'):
+            self.engine.tick(1)
+        self.assertEqual(state.read(self.engine.file),row)
+        self.stores['origin'].backup.assert_not_called()
+
+    def test_large_receipt_index(self):
+        ledger=backup.ledger
+        s=self.engine.tick(1)
+        point=s['points'][0]
+        s['points']=[dict(point,id=f'{i:064x}',proof=dict(path='p',samples=['a'*4096]),
+                          sent={'other':f'{i+2000:064x}'}) for i in range(1024)]
+        self.assertGreater(len(state.encode(s)),state.LIMIT)
+        path=self.engine.file
+        ledger.commit(path,s)
+        self.assertEqual(self.engine.status(),s)
+        self.assertLess(path.stat().st_size,state.LIMIT)
+        self.assertFalse(self.stores['origin'].raw.called)
+        pages=list(self.root.glob('receipts-*.json'))
+        self.assertTrue(pages)
+        with patch.object(ledger,'save',side_effect=OSError),self.assertRaises(OSError):
+            ledger.commit(path,dict(s,points=[]))
+        self.assertEqual(self.engine.status(),s)
+        saved=state.read(pages[0])
+        state.save(pages[0],dict(points=[]))
+        with self.assertRaisesRegex(ValueError,'page mismatch'):
+            self.engine.tick(2)
+        state.save(pages[0],saved)
+        ledger.commit(path,dict(s,points=[point]))
+        self.assertEqual(self.engine.status()['points'],[point])
+        self.assertFalse(any(page.exists() for page in pages))
+
+    def test_repository_process(self):
+        password=self.root/'key'
+        password.write_bytes(b'fixture')
+        password.chmod(0o600)
+        binary=self.root/'test'
+        binary.write_text('#!/bin/sh\nhead -c 2097152 /dev/zero\n')
+        binary.chmod(0o700)
+        repo=backup.Restic(str(binary),str(self.root),'a'*64,password,zone='UTC',timeout_seconds=1)
+        sizes=[]
+        self.assertEqual(repo.raw('dump',consume=lambda b:sizes.append(len(b))),b'')
+        self.assertEqual(sum(sizes),2097152)
+        self.assertLessEqual(max(sizes),65536)
+        binary.write_text('#!/bin/sh\nsleep 30 & wait\n')
+        with self.assertRaises(TimeoutError):
+            repo.raw('snapshots')
+
     def test_evidence_readback(self):
         repo=object.__new__(backup.Restic)
-        repo.raw=Mock(side_effect=[b'data',b'wrong'])
+        blocks=iter([b'data',b'wrong'])
+        repo.raw=Mock(side_effect=lambda *args,consume:consume(next(blocks)))
         import hashlib
         sample=dict(path='sample',digest=hashlib.sha256(b'data').hexdigest())
         with self.assertRaises(ValueError):
@@ -282,7 +379,7 @@ class Schedule(Cases):
         self.stores['origin'].raw.side_effect=[TimeoutError,b'']
         self.assertIn('maintenance',self.engine.tick(1)['faults'])
         self.assertNotIn('maintenance',self.engine.tick(86401)['faults'])
-        self.stores['other'].raw.assert_called_once_with('check','--read-data')
+        self.stores['other'].raw.assert_called_once_with('check','--read-data',consume=backup.discard)
 
     def test_inactive_daemon_not_contacted(self):
         def query(*args):

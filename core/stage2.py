@@ -1,4 +1,5 @@
 """One private prefix, immutable prepared generations and a revocable local grant."""
+from dataclasses import dataclass
 from pathlib import Path
 import os
 import secrets
@@ -13,8 +14,12 @@ from .state import encode, exclusive, read, require, save, syncdir, trusted
 
 
 def tools(base,packages=()):
+    seen=set()
     for key,archive,version,digest in packages:
-        require(key in ('restic','rclone'),'unexpected package')
+        require(key in ('restic','rclone') and key not in seen,'unexpected package')
+        seen.add(key)
+        require(infra.digest(Path(archive))==oid(digest),'bad package digest')
+    for key,archive,version,digest in packages:
         infra.Tool(base,key).install(archive,version,digest)
 
 
@@ -73,6 +78,16 @@ def private(local,ref,key,context,*,artifact=False):
         return sha(encode(doc))
 
 
+@dataclass(frozen=True)
+class Preparation:
+    rollout: dict | None
+    tasks: list[dict]
+    receipt: str | None
+    repository: dict | None
+    files: dict[str,tuple[int,bytes]]
+    backup: bool
+
+
 class Stage:
     def __init__(self,root):
         require(root.is_absolute() and root!=Path('/') and root.resolve()==root and
@@ -111,35 +126,40 @@ class Stage:
         effective='active' if granted else 'blocked' if active or row['running'] else 'prepare'
         return dict(build=doc,selection=row,effective=effective)
 
-    def prepare(self,pair,plan,facts,base,*,target=None,apt=None,source=None,inject=lambda _:None):
+    def _preflight(self,prior,pair,plan,facts,target,apt,source) -> Preparation:
+        require(not any(self.grants.iterdir()) and (not prior or
+                prior['mode']=='prepare' and not prior['running']),'not quiescent')
+        if prior:
+            require(self.inspect()['site']==plan['site'],'wrong site')
+        data=pair[1]
+        settings={k:data['site/'+k] for k in installer.SITE}
+        stage1.preview('resume',settings,facts,prior=plan)
+        site,res,_=config(*(settings[k] for k in installer.SITE))
+        require(all(d['field'] in ('docker','compose','restic','rclone') for d in plan['differences']),
+                'unresolved host differences')
+        spec=res.get('rollout')
+        tasks=spec['tasks'] if spec and plan['mode']=='restore' else []
+        require(bool(tasks)==(source is not None),'supply one reviewed recovery receipt')
+        if tasks:
+            require(source.resolve()==source and 0<trusted(source).st_size<=1048576,'invalid receipt')
+            source_id=sha(source.read_bytes())
+        else:
+            source_id=None
+        repo=None
+        files={}
+        if site['features']['docker']:
+            require(target and apt,'container preflight missing')
+            sources,repo=debian.repository(target,facts,apt)
+            files.update({k:(0o644,v) for k,v in sources.items()})
+        needs_backup=site['features']['backup'] or plan['mode']=='restore'
+        return Preparation(spec,tasks,source_id,repo,files,needs_backup)
+
+    def prepare(self,pair,plan,facts,base,*,target=None,apt=None,source=None,packages=(),inject=lambda _:None):
         with exclusive(self.root):
             prior=self.selection()
-            require(not any(self.grants.iterdir()) and (not prior or
-                    prior['mode']=='prepare' and not prior['running']),'not quiescent')
-            if prior:
-                require(self.inspect()['site']==plan['site'],'wrong site')
-            manifest,data=pair
-            settings={k:data['site/'+k] for k in installer.SITE}
-            stage1.preview('resume',settings,facts,prior=plan)
-            site,res,_=config(*(settings[k] for k in installer.SITE))
-            require(all(d['field'] in ('docker','compose','restic','rclone') for d in plan['differences']),
-                    'unresolved host differences')
-            pins=inventory(base,site['features']['backup'] or plan['mode']=='restore')
-            runtime=base/'python'/pins['python']['archive']
-            spec=res.get('rollout')
-            tasks=spec['tasks'] if spec and plan['mode']=='restore' else []
-            require(bool(tasks)==(source is not None),'supply one reviewed recovery receipt')
-            if tasks:
-                require(source.resolve()==source and 0<trusted(source).st_size<=1048576,'invalid receipt')
-                source_id=sha(source.read_bytes())
-            else:
-                source_id=None
-            repo=None
-            files={}
-            if site['features']['docker']:
-                require(target and apt,'container preflight missing')
-                sources,repo=debian.repository(target,facts,apt)
-                files.update({k:(0o644,v) for k,v in sources.items()})
+            request=self._preflight(prior,pair,plan,facts,target,apt,source)
+            spec,files=request.rollout,request.files
+            require(not packages or request.backup,'unexpected package')
             identifier=secrets.token_hex(32)
             with tempfile.TemporaryDirectory(dir=self.versions) as d:
                 temp=Path(d)
@@ -147,6 +167,11 @@ class Stage:
                 prefix.mkdir(mode=0o700)
                 installer.change(prefix,pair)
                 inject('pair')
+                # Tool versions are independently managed. Never select one before
+                # validating the request under the same lock as the generation.
+                tools(base,packages)
+                pins=inventory(base,request.backup)
+                runtime=base/'python'/pins['python']['archive']
                 local=Local(prefix/'slots/current',temp)
                 if spec:
                     reader=None
@@ -159,9 +184,9 @@ class Stage:
                     interpreter(temp/'image',spec['label'],runtime)
                 inject('image')
                 doc=dict(id=identifier,site=plan['site'],environment=plan['environment'],
-                         plan=sha(encode(plan)),pair=sha(encode(manifest)),tools=pins,base=str(base),
-                         repository=repo,image=infra.tree(temp/'image'),
-                         tasks=tasks,source=source_id)
+                         plan=sha(encode(plan)),pair=sha(encode(pair[0])),tools=pins,base=str(base),
+                         repository=request.repository,image=infra.tree(temp/'image'),
+                         tasks=request.tasks,source=request.receipt)
                 save(temp/'build.json',doc)
                 temp.rename(self.versions/identifier)
                 syncdir(self.versions)

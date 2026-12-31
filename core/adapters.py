@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 
 from . import hooks, installer
-from .contracts import config, fields, name, oid
+from .contracts import automatic, config, fields, name, oid
 from .state import LIMIT, decode, read, require, trusted
 from .sources import sha
 from .release import Records
@@ -56,10 +56,9 @@ class BoundRecords(Records):
 
 
 class HookHost:
-    def __init__(self,binding):
+    def __init__(self,binding,*,batch=False):
         policy=binding.resource.get('policy',{})
-        require(policy.get('automatic_rollback') is True and not policy.get('confirmation'),
-                'resource requires standalone handling')
+        automatic({'automatic_rollback':False,**policy},batch=batch)
         self.call=binding.call
 
     def prepare(self,old,new):

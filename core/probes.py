@@ -21,6 +21,10 @@ def grade(n,thresholds):
 
 
 def resources(mount,limits):
+    # A missing mount can leave a perfectly healthy directory on the parent disk.
+    with Path('/proc/self/mountinfo').open('rb') as table:
+        if not any(row.split()[4]==os.fsencode(mount) for row in table):
+            return dict(status='critical',reason='mount')
     def cpu():
         counts=list(map(int,Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
         return sum(counts),sum(counts[3:5])

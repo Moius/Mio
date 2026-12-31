@@ -2,7 +2,8 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock,patch
+from types import SimpleNamespace
 from core import release, compose, sync, state
 from test_installer import git
 
@@ -92,12 +93,11 @@ class Scenario(unittest.TestCase):
             running.verify(item('a'))
 
     def test_verification_hook_rollback(self):
-        from types import SimpleNamespace
         def call(kind,target):
             self.assertEqual(kind,'verify')
             if target['image_id']==item('b')['image_id']:
                 raise ValueError('rejected')
-        resource=dict(kind='compose',service='app',hooks={'verify':'check'})
+        resource=dict(kind='compose',service='app',source='build',hooks={'verify':'check','build':'make'})
         bound=SimpleNamespace(resource=resource,call=call)
         self.job.host=compose.Compose.from_binding(bound,'demo',self.root/'base',
                                                   self.root/'override',20,self.docker)
@@ -105,6 +105,62 @@ class Scenario(unittest.TestCase):
             self.job.change(item('b'))
         self.assertEqual(self.docker.live,item('a')['image_id'])
         self.assertFalse(self.sent)
+
+    def bind(self,resource):
+        bound=SimpleNamespace(resource=resource,call=Mock())
+        self.job.host=compose.Compose.from_binding(bound,'demo',self.root/'base',
+                                                  self.root/'override',20,self.docker)
+        return bound
+
+    def test_automatic_policy(self):
+        self.docker.commands.clear()
+        resource=dict(kind='compose',service='app',source='registry',image='example',hooks={})
+        for policy in (dict(confirmation=True),dict(automatic_rollback=False)):
+            with self.assertRaisesRegex(ValueError,'standalone'):
+                self.bind(dict(resource,policy=policy))
+        with self.assertRaisesRegex(ValueError,'batch'):
+            compose.Compose.from_binding(SimpleNamespace(resource=resource),'demo',
+                self.root/'base',self.root/'override',20,self.docker,batch=True)
+        self.assertFalse(self.docker.commands)
+        bound=self.bind(dict(resource,policy=dict(stop_timeout=120),hooks={'preflight':'check'}))
+        a,b=item('a',True),item('b',True)
+        del a['source_tag']
+        self.docker.pins[a['repo_digest']]=a['image_id']
+        state.save(self.job.path,dict(self.job.state(),active=dict(self.base,current=a)))
+        wrong=dict(b,image='other',repo_digest='other@sha256:'+'b'*64)
+        for obj in (wrong,dict(wrong,image_id=a['image_id']),item('b')):
+            with self.assertRaises(ValueError):
+                self.job.host.pull(a,obj)
+            with self.assertRaises(ValueError):
+                self.job.change(obj)
+            with self.assertRaises(ValueError):
+                self.job.host.apply(obj)
+        self.assertFalse(self.docker.commands)
+        self.job.host.pull(a,b)
+        bound.call.side_effect=ValueError('preflight failed')
+        with self.assertRaisesRegex(ValueError,'preflight failed'):
+            self.job.change(b)
+        self.assertFalse(self.job.state()['inflight'])
+        self.assertFalse((self.root/'override').exists())
+        bound.call.side_effect=None
+        self.job.change(b)
+        self.job.change()
+        self.assertEqual(self.docker.live,a['image_id'])
+        starts=[c for c in self.docker.commands if 'up' in c]
+        self.assertEqual([c[c.index('--timeout')+1] for c in starts],['120','120'])
+
+    def test_build_rejects_registry(self):
+        self.docker.commands.clear()
+        self.bind(dict(kind='compose',service='app',source='build',hooks={'build':'make'}))
+        with self.assertRaisesRegex(ValueError,'image source'):
+            self.job.host.pull(item('a'),item('b',True))
+        self.assertFalse(self.docker.commands)
+
+    def test_variant(self):
+        arm=dict(item('b'),platform='linux/arm/v7')
+        self.host.run=Mock(side_effect=['',arm['image_id']+' linux/arm/v7'])
+        self.host.pin(arm)
+        self.assertIn('{{.Variant}}',self.host.run.call_args.args[0][-2])
 
     def test_digest(self):
         a,b=item('a'),item('b',True)

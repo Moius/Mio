@@ -15,6 +15,7 @@ schema = 1
 "core/sync.py" = {source="core/sync.py", mode="0600"}
 "core/adapters.py" = {source="core/adapters.py", mode="0600"}
 "core/bindings.py" = {source="core/bindings.py", mode="0600"}
+"core/ledger.py" = {source="core/ledger.py", mode="0600"}
 "core/backup.py" = {source="core/backup.py", mode="0600"}
 "core/notify.py" = {source="core/notify.py", mode="0600"}
 "core/chat.py" = {source="core/chat.py", mode="0600"}

@@ -70,34 +70,46 @@ def receipt(raw, request_id, operation):
     return doc
 
 
+def stream(command, work, env, inp, timeout, consume):
+    """Bound a process group and consume output without retaining stderr or arguments."""
+    end = time.monotonic() + timeout
+    with selectors.DefaultSelector() as selector, sp.Popen(
+            command, cwd=work, env=env, stdin=inp, stdout=sp.PIPE, stderr=sp.DEVNULL,
+            start_new_session=True, umask=0o077) as child:
+        try:
+            selector.register(child.stdout, selectors.EVENT_READ)
+            while True:
+                left = end - time.monotonic()
+                if left <= 0 or not selector.select(left):
+                    raise TimeoutError('process deadline')
+                block = os.read(child.stdout.fileno(), 65536)
+                if not block:
+                    break
+                consume(block)
+            try:
+                code = child.wait(timeout=max(0, end-time.monotonic()))
+            except sp.TimeoutExpired:
+                raise TimeoutError('process deadline') from None
+            require(code == 0, 'process failed')
+        finally:
+            if child.returncode is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
 def exchange(command, work, data, timeout):
-    # No inherited input, credentials or stderr. Bound live pipe reads even for a noisy child.
-    with tempfile.TemporaryFile(dir=work) as inp, selectors.DefaultSelector() as selector:
+    out = bytearray()
+    def consume(block):
+        require(len(out)+len(block) <= MAX, 'large reply')
+        out.extend(block)
+    with tempfile.TemporaryFile(dir=work) as inp:
         inp.write(data)
         inp.seek(0)
-        end = time.monotonic() + timeout
-        with sp.Popen(command, cwd=work, env={'PATH':'/usr/bin:/bin', 'LC_ALL':'C.UTF-8'},
-                      stdin=inp, stdout=sp.PIPE, stderr=sp.DEVNULL, start_new_session=True,
-                      umask=0o077) as child:
-            try:
-                selector.register(child.stdout, selectors.EVENT_READ)
-                out = bytearray()
-                while True:
-                    if time.monotonic() >= end or not selector.select(end - time.monotonic()):
-                        raise TimeoutError('hook deadline')
-                    block = os.read(child.stdout.fileno(), 8192)
-                    if not block:
-                        break
-                    out.extend(block)
-                    require(len(out) <= MAX, 'large reply')
-                require(child.wait(timeout=max(0, end-time.monotonic())) == 0, 'hook failed')
-                return bytes(out)
-            finally:
-                if child.returncode is None:
-                    try:
-                        os.killpg(child.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+        stream(command, work, {'PATH':'/usr/bin:/bin', 'LC_ALL':'C.UTF-8'},
+               inp, timeout, consume)
+    return bytes(out)
 
 
 def invoke(root, spec, digest, resource, work, context):

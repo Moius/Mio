@@ -82,82 +82,117 @@ def aliases(mapping):
     return mapping
 
 
-def config(site, services, monitor):
-    s, r, m = map(table, (site, services, monitor))
-    fields(s, 'schema site paths features','host backup')
-    fields(s['site'], 'id timezone')
-    name(s['site']['id'])
-    ZoneInfo(relative(s['site']['timezone']))
-    fields(s['paths'], 'data state config')
-    for path in s['paths'].values():
-        require(type(path) is str and path.startswith('/'), 'absolute path required')
-        relative(path[1:])
-    features = s['features']
-    fields(features, 'docker backup monitor telegram sync')
-    require(all(type(v) is bool for v in features.values()), 'feature flag')
-    require(not features['telegram'] or features['monitor'], 'monitor required')
-    fields(r, 'schema resources hooks','rollout')
+def automatic(policy, *, batch=False):
+    """Callers must declare batch intent before starting any resource."""
+    require(not batch or policy.get('batch') is True,'batch not allowed')
+    require(not policy.get('confirmation',False) and policy.get('automatic_rollback',True) is True,
+            'resource requires standalone handling')
+
+
+def _resource(res,features,hooks):
+    fields(res, 'kind hooks', 'service source image policy')
+    require(res['kind'] in ('compose', 'custom'), 'resource kind')
+    if res['kind'] == 'compose':
+        require(features['docker'] and res.get('source') in ('registry', 'build'), 'source')
+        matches(res.get('service'), r'[a-zA-Z0-9_][a-zA-Z0-9_.-]*')
+        if res['source']=='registry' or 'image' in res:
+            relative(res.get('image'))
+        if res['source']=='build':
+            require('build' in res['hooks'], 'build hook required')
+    else:
+        require('action' in res['hooks'] and not {'service','source','image'} & res.keys(),
+                'custom resource')
+    policy = res.get('policy', {})
+    fields(policy, '', 'batch automatic_rollback confirmation stop_timeout verification')
+    for key, value in policy.items():
+        if key == 'verification':
+            require(res['kind']=='compose' and value in ('running','health','hook'),
+                    'unknown verification mode')
+        elif key == 'stop_timeout':
+            require(res['kind']=='compose','stop timeout requires compose')
+            integer(value, 1, 86400)
+        else:
+            require(type(value) is bool, 'policy')
+    require(type(res['hooks']) is dict, 'hook bindings')
+    if res['kind']=='compose' and 'verification' in policy:
+        require((policy['verification']=='hook') == ('verify' in res['hooks']),
+                'verification hook mismatch')
+    for phase, key in res['hooks'].items():
+        require(phase in KINDS and hooks.get(key, {}).get('kind') == phase, 'hook binding')
+
+
+def _host(host):
+    fields(host,'','interface ipv4 ipv6 mounts ports architecture')
+    for k in ('interface','architecture'):
+        if k in host:
+            matches(host[k],r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}')
+    for k in ('ipv4','ipv6','mounts','ports'):
+        require(type(host.get(k,[])) is list,'host values')
+    for version in (4,6):
+        key='ipv'+str(version)
+        if key in host:
+            for value in host[key]:
+                require(type(value) is str and ipaddress.ip_address(value).version==version,'address')
+            host[key]=sorted({str(ipaddress.ip_address(value)) for value in host[key]})
+    for path in host.get('mounts',[]):
+        require(path=='/' or path.startswith('/') and relative(path[1:]),'mount')
+    for i,port in enumerate(host.get('ports',[])):
+        matches(port,r'(tcp|udp)[46]/[0-9]{1,5}')
+        protocol,number=port.split('/')
+        integer(int(number),1,65535)
+        host['ports'][i]=f'{protocol}/{int(number)}'
+
+
+def _probe(probe,features,hooks):
+    require(type(probe) is dict, 'probe')
+    if probe.get('kind') == 'https':
+        fields(probe, 'kind url expected_status','location address cert_days timeout_seconds')
+        require(type(probe['url']) is str and not any(
+            c.isspace() or ord(c) < 32 for c in probe['url']), 'probe URL')
+        url = urlsplit(probe['url'])
+        require(url.scheme == 'https' and url.hostname and url.username is None
+                and not url.query and not url.fragment, 'probe URL')
+        integer(probe['expected_status'], 100, 599)
+        if 300<=probe['expected_status']<400:
+            dest=urlsplit(probe.get('location',''))
+            require(dest.scheme in ('https','http') and dest.hostname and dest.username is None
+                    and not dest.query and not dest.fragment,'redirect target')
+        else:
+            require('location' not in probe,'unexpected redirect')
+        if 'address' in probe:
+            ipaddress.ip_address(probe['address'])
+        if 'timeout_seconds' in probe:
+            integer(probe['timeout_seconds'],1,120)
+        if 'cert_days' in probe:
+            warn,critical=probe['cert_days']
+            integer(warn,1,3650)
+            integer(critical,0,warn-1)
+    elif probe.get('kind')=='host':
+        fields(probe,'kind mount thresholds')
+        path=probe['mount']
+        require(path=='/' or path.startswith('/') and relative(path[1:]),'mount')
+        warn,critical=probe['thresholds']
+        integer(warn,1,99)
+        integer(critical,warn+1,100)
+    elif probe.get('kind') in ('unit','docker'):
+        fields(probe,'kind target')
+        matches(probe['target'],r'[A-Za-z0-9_][A-Za-z0-9_.@-]{0,150}')
+        require(probe['kind']!='docker' or features['docker'],'docker disabled')
+    else:
+        fields(probe, 'kind hook')
+        require(probe['kind'] == 'hook' and hooks.get(probe['hook'], {}).get('kind') == 'probe',
+                'probe binding')
+
+
+def _monitor(m,features,hooks):
     fields(m, 'schema monitor probes','heartbeat dependencies aliases')
     aliases(m.get('aliases',{}))
     fields(m['monitor'], 'interval_seconds')
     integer(m['monitor']['interval_seconds'], 1, 86400)
-    for group in (r['resources'], r['hooks'], m['probes']):
-        require(type(group) is dict, 'expected table')
-        for key in group:
-            name(key)
-    hooks = r['hooks']
-    for spec in hooks.values():
-        hook(spec)
-    for res in r['resources'].values():
-        fields(res, 'kind hooks', 'service source image policy')
-        require(res['kind'] in ('compose', 'custom'), 'resource kind')
-        if res['kind'] == 'compose':
-            require(features['docker'] and res.get('source') in ('registry', 'build'), 'source')
-            matches(res.get('service'), r'[a-zA-Z0-9_][a-zA-Z0-9_.-]*')
-            if res['source'] == 'registry':
-                relative(res.get('image'))
-            else:
-                require('build' in res['hooks'], 'build hook required')
-        else:
-            require('action' in res['hooks'] and not {'service','source','image'} & res.keys(),
-                    'custom resource')
-        policy = res.get('policy', {})
-        fields(policy, '', 'batch automatic_rollback confirmation stop_timeout verification')
-        for key, value in policy.items():
-            if key == 'verification':
-                require(res['kind']=='compose' and value in ('running','health','hook'),
-                        'unknown verification mode')
-            elif key == 'stop_timeout':
-                integer(value, 1, 86400)
-            else:
-                require(type(value) is bool, 'policy')
-        require(type(res['hooks']) is dict, 'hook bindings')
-        if res['kind']=='compose' and 'verification' in policy:
-            require((policy['verification']=='hook') == ('verify' in res['hooks']),
-                    'verification hook mismatch')
-        for phase, key in res['hooks'].items():
-            require(phase in KINDS and hooks.get(key, {}).get('kind') == phase, 'hook binding')
     require(not m['probes'] or features['monitor'], 'monitor disabled')
-    if 'host' in s:
-        host=s['host']
-        fields(host,'','interface ipv4 ipv6 mounts ports architecture')
-        for k in ('interface','architecture'):
-            if k in host:
-                matches(host[k],r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}')
-        for k in ('ipv4','ipv6','mounts','ports'):
-            require(type(host.get(k,[])) is list,'host values')
-        for version in (4,6):
-            for value in host.get('ipv'+str(version),[]):
-                require(type(value) is str and ipaddress.ip_address(value).version==version,'address')
-        for path in host.get('mounts',[]):
-            require(path=='/' or path.startswith('/') and relative(path[1:]),'mount')
-        for port in host.get('ports',[]):
-            matches(port,r'(tcp|udp)[46]/[0-9]{1,5}')
-            integer(int(port.split('/')[1]),1,65535)
-    if 'backup' in s:
-        from .backup import policy
-        policy(s['backup'],hooks)
-        require(features['backup'] or not s['backup']['tasks'],'backup disabled')
+    require('publication' not in m['probes'],'reserved probe')
+    for probe in m['probes'].values():
+        _probe(probe,features,hooks)
     require(features['monitor'] or not m.get('heartbeat'),'monitor disabled')
     for key,spec in m.get('heartbeat',{}).items():
         name(key)
@@ -174,46 +209,41 @@ def config(site, services, monitor):
             matches(pattern,r'[A-Za-z0-9_.*-]+')
         if 'reason' in rule:
             name(rule['reason'])
-    for probe in m['probes'].values():
-        require(type(probe) is dict, 'probe')
-        if probe.get('kind') == 'https':
-            fields(probe, 'kind url expected_status','location address cert_days timeout_seconds')
-            require(type(probe['url']) is str and not any(
-                c.isspace() or ord(c) < 32 for c in probe['url']), 'probe URL')
-            url = urlsplit(probe['url'])
-            require(url.scheme == 'https' and url.hostname and url.username is None
-                    and not url.query and not url.fragment, 'probe URL')
-            integer(probe['expected_status'], 100, 599)
-            if 300<=probe['expected_status']<400:
-                dest=urlsplit(probe.get('location',''))
-                require(dest.scheme in ('https','http') and dest.hostname and dest.username is None
-                        and not dest.query and not dest.fragment,'redirect target')
-            else:
-                require('location' not in probe,'unexpected redirect')
-            if 'address' in probe:
-                ipaddress.ip_address(probe['address'])
-            if 'timeout_seconds' in probe:
-                integer(probe['timeout_seconds'],1,120)
-            if 'cert_days' in probe:
-                warn,critical=probe['cert_days']
-                integer(warn,1,3650)
-                integer(critical,0,warn-1)
-        elif probe.get('kind')=='host':
-            fields(probe,'kind mount thresholds')
-            path=probe['mount']
-            require(path=='/' or path.startswith('/') and relative(path[1:]),'mount')
-            warn,critical=probe['thresholds']
-            integer(warn,1,99)
-            integer(critical,warn+1,100)
-        elif probe.get('kind') in ('unit','docker'):
-            fields(probe,'kind target')
-            matches(probe['target'],r'[A-Za-z0-9_][A-Za-z0-9_.@-]{0,150}')
-            require(probe['kind']!='docker' or features['docker'],'docker disabled')
-        else:
-            fields(probe, 'kind hook')
-            require(probe['kind'] == 'hook' and hooks.get(probe['hook'], {}).get('kind') == 'probe',
-                    'probe binding')
+
+
+def config(site, services, monitor):
+    s, r, m = map(table, (site, services, monitor))
+    fields(s, 'schema site paths features','host backup')
+    fields(s['site'], 'id timezone')
+    name(s['site']['id'])
+    ZoneInfo(relative(s['site']['timezone']))
+    fields(s['paths'], 'data state config')
+    for path in s['paths'].values():
+        require(type(path) is str and path.startswith('/'), 'absolute path required')
+        relative(path[1:])
+    features = s['features']
+    fields(features, 'docker backup monitor telegram sync')
+    require(all(type(v) is bool for v in features.values()), 'feature flag')
+    require(not features['telegram'] or features['monitor'], 'monitor required')
+    fields(r, 'schema resources hooks','rollout')
+    for group in (r['resources'], r['hooks'], m.get('probes')):
+        require(type(group) is dict, 'expected table')
+        for key in group:
+            name(key)
+    hooks = r['hooks']
+    for spec in hooks.values():
+        hook(spec)
+    for res in r['resources'].values():
+        _resource(res,features,hooks)
+    if 'host' in s:
+        _host(s['host'])
+    if 'backup' in s:
+        from .backup import policy
+        policy(s['backup'],hooks)
+        require(features['backup'] or not s['backup']['tasks'],'backup disabled')
+    _monitor(m,features,hooks)
     if 'rollout' in r:
         from .layout import validate
-        validate(r['rollout'],hooks)
+        interval=m['monitor']['interval_seconds'] if features['monitor'] else None
+        validate(r['rollout'],hooks,monitor_interval=interval)
     return s, r, m

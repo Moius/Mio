@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import subprocess as sp
 from zoneinfo import ZoneInfo
+from .hooks import stream
 from .contracts import fields, integer, name, oid, relative
-from .state import exclusive, read, require, save, trusted
+from . import ledger
+from .state import exclusive, require, trusted
 
 
 def policy(cfg, hooks):
@@ -37,9 +39,15 @@ def policy(cfg, hooks):
                                  for k in task['destinations']},'unused store')
 
 
+def discard(block):
+    pass
+
+
 class Restic:
     """An existing repository, pinned by its config ID. No init or unlock operation."""
-    def __init__(self, binary, location, expected, password, *, transport=None, config=None, zone):
+    def __init__(self, binary, location, expected, password, *, transport=None, config=None, zone, timeout_seconds=21600):
+        integer(timeout_seconds,1,7*86400)
+        self.timeout=timeout_seconds
         self.binary=Path(binary)
         self.location=location
         self.expected=oid(expected)
@@ -57,15 +65,22 @@ class Restic:
             require(Path(location).is_absolute() and Path(location).resolve()==Path(location),'repository')
         require(self.binary.is_absolute(),'backup executable')
 
-    def raw(self,*args,cwd='/'):
+    def raw(self,*args,cwd='/',consume=None):
         for path in (self.password,self.config):
             if path:
                 st=trusted(path)
                 require(path.resolve()==path and st.st_size and not st.st_mode & 0o077,'credential file')
-        proc=sp.run([self.binary,'--no-cache','-r',self.location,*args],env=self.env,
-                    cwd=cwd,stdin=sp.DEVNULL,capture_output=True)
-        require(proc.returncode==0,'repository operation failed')
-        return proc.stdout
+        out=bytearray()
+        def collect(block):
+            out.extend(block)
+            if args[0]=='backup':
+                # Progress lines precede a final summary. Keep only the tail.
+                del out[:max(0,len(out)-(1<<20))]
+            else:
+                require(len(out)<=32<<20,'repository output limit')
+        stream([self.binary,'--no-cache','-r',self.location,*args],cwd,self.env,
+               sp.DEVNULL,self.timeout,consume if consume is not None else collect)
+        return bytes(out)
 
     def identify(self):
         require(json.loads(self.raw('cat','config'))['id']==self.expected,'repository mismatch')
@@ -76,8 +91,9 @@ class Restic:
 
     def verify(self,snap,proof):
         for item in [proof,*proof.get('samples',[])]:
-            data=self.raw('dump',oid(snap),'/'+relative(item['path']))
-            require(hashlib.sha256(data).hexdigest()==oid(item['digest']),'readback mismatch')
+            digest=hashlib.sha256()
+            self.raw('dump',oid(snap),'/'+relative(item['path']),consume=digest.update)
+            require(digest.hexdigest()==oid(item['digest']),'readback mismatch')
 
     def backup(self,host,key,source,proof):
         self.identify()
@@ -97,7 +113,7 @@ class Restic:
             origin.identify()
             require(origin.expected!=self.expected and origin.config in (None,self.config),'source')
             self.raw('copy','--from-repo',origin.location,'--from-password-file',
-                     str(origin.password),oid(record['id']))
+                     str(origin.password),oid(record['id']),consume=discard)
             rows=existing()
         require(len(rows)==1 and rows[0]['tags']==[record['task']]
                 and rows[0]['hostname']==record['host'],'copy mismatch')
@@ -125,15 +141,15 @@ class Engine:
         require(set(stores)==set(cfg['stores']) and
                 len({s.expected for s in stores.values()})==len(stores),'unbound repository')
 
-    def status(self):
+    def status(self) -> ledger.Schedule:
         bindings={k:v.expected for k,v in self.stores.items()}
-        state=read(self.file) if self.file.exists() else dict(host=self.host,repositories=bindings,
+        state=ledger.load(self.file) if self.file.exists() else dict(schema=1,host=self.host,repositories=bindings,
                 points=[],faults={},slots={},retry={},running=None)
         require(state['host']==self.host and state['repositories']==bindings,'repository drift')
         return state
 
     def _save(self):
-        save(self.file,self.s)
+        ledger.commit(self.file,self.s)
 
     def _attempt(self,key,now,fn,force=False):
         retry=self.s['retry'].get(key,{})
@@ -151,6 +167,7 @@ class Engine:
         else:
             self.s['retry'].pop(key,None)
             self.s['faults'].pop(key,None)
+        # Commit success, receipts and the cleared running marker together.
         self.s['running']=None
         self._save()
 
@@ -196,15 +213,13 @@ class Engine:
             else:
                 require(result is True,'delegated operation incomplete')
         self.s['slots'][key]=day
-        self._save()
 
-    def _send(self,point,dest):
+    def _send(self,point: ledger.Point,dest: str) -> None:
         require(self.admit(dest,point['task'],point['size']),'admission')
         copied=self.stores[dest].copy(self.stores[point['source']],point)
         point['sent'][dest]=oid(copied)
-        self._save()
 
-    def tick(self,now,*,deliver_only=False):
+    def tick(self,now,*,deliver_only=False) -> ledger.Schedule:
         with exclusive(self.folder):
             self.s=self.status()
             local=dt.datetime.fromtimestamp(now,self.zone)
@@ -226,23 +241,26 @@ class Engine:
             if self.s.get('fallback') and not set(self.s['faults'])-{'maintenance','reconcile'}:
                 self._attempt('reconcile',now,self._reconcile,deliver_only)
             if not deliver_only and minute>=self.cfg['minute']:
-                weekly=local.weekday()==self.cfg['weekday']
-                if weekly and self.s['slots'].get('.maintenance','')<day:
-                    self.s.setdefault('check_due',day)
-                weekly='check_due' in self.s
-                full=weekly and dt.date.fromisoformat(self.s['check_due']).day<=7
-                def service():
-                    if weekly:
-                        for repo in self.stores.values():
-                            repo.identify()
-                            repo.raw('check',*(['--read-data'] if full else []))
-                    if self.cfg['cleanup']:
-                        self._clean(True,weekly)
-                    self.s.pop('check_due',None)
-                    self.s['slots']['.maintenance']=day
-                if (weekly or self.cfg['cleanup']) and self.s['slots'].get('.maintenance','')<day:
-                    self._attempt('maintenance',now,service)
+                self._maintenance(local,now,day)
             return self.s
+
+    def _maintenance(self,local,now,day):
+        weekly=local.weekday()==self.cfg['weekday']
+        if weekly and self.s['slots'].get('.maintenance','')<day:
+            self.s.setdefault('check_due',day)
+        weekly='check_due' in self.s
+        full=weekly and dt.date.fromisoformat(self.s['check_due']).day<=7
+        def service():
+            if weekly:
+                for repo in self.stores.values():
+                    repo.identify()
+                    repo.raw('check',*(['--read-data'] if full else []),consume=discard)
+            if self.cfg['cleanup']:
+                self._clean(True,weekly)
+            self.s.pop('check_due',None)
+            self.s['slots']['.maintenance']=day
+        if (weekly or self.cfg['cleanup']) and self.s['slots'].get('.maintenance','')<day:
+            self._attempt('maintenance',now,service)
 
     def _index(self):
         # Keep each snapshot tied to its repository. Retention may differ by store.
@@ -288,7 +306,7 @@ class Engine:
         for row in self.s['fallback']:
             task=row['task']
             current=latest.get(task)
-            require(current and current['id']!=row.get('previous') and current['day']>=row['day']
+            require(current and current['id']!=row['previous'] and current['day']>=row['day']
                     and row.get('destinations')==[current['source'],*current['targets']]
                     and row.get('proof') and row['verified'],'recovery not proven')
             if task not in checked:
@@ -315,7 +333,7 @@ class Engine:
             if prune:
                 for repo in self.stores.values():
                     repo.identify()
-                    repo.raw('check')
+                    repo.raw('check',consume=discard)
             return self._clean(apply,prune)
 
     def _clean(self,apply,prune):
@@ -344,9 +362,9 @@ class Engine:
             repo=self.stores[store]
             repo.identify()
             if ids and apply:
-                repo.raw('forget',*ids)
+                repo.raw('forget',*ids,consume=discard)
             if prune:
-                repo.raw('prune',*([] if apply else ['--dry-run']))
+                repo.raw('prune',*([] if apply else ['--dry-run']),consume=discard)
         if apply:
             remaining=self._inventory(known)
             for store,rows in remaining.items():

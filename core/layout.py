@@ -4,7 +4,7 @@ from .contracts import fields, integer, name, matches, relative
 from .state import require
 
 
-def validate(spec,hooks):
+def validate(spec,hooks,*,monitor_interval=None):
     fields(spec,'label account tasks writers','reader')
     for word in ('label','account'):
         matches(spec[word],r'[a-z][a-z0-9_-]{0,30}')
@@ -24,6 +24,9 @@ def validate(spec,hooks):
         require(key not in seen,'ambiguous action')
         fields(item,'hook','interval')
         action(item['hook'])
+        if item.get('interval')=='monitor':
+            require(monitor_interval is not None,'monitor disabled')
+            item['interval']=monitor_interval
         if 'interval' in item:
             integer(item['interval'],1,86400)
     if 'reader' in spec:

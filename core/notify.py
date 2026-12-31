@@ -129,6 +129,8 @@ def cycle(folder,rows,generated,*,ttl,zone,routes,eligible,beat,clock,write,allo
         path=folder/'delivery.json'
         ledger=read(path) if path.exists() else {}
         rows=dict(rows)
+        require(all(k!='publication' and not k.startswith('heartbeat.') for k in rows),
+                'reserved probe')
         public(rows,generated,ttl,allowed,aliases=aliases)
         require(generated<=clock()<generated+ttl,'expired observation')
         tz=ZoneInfo(zone)

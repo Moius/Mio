@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from core import debian, installer, infra, stage1, stage2
+from core import installer, infra, stage1, stage2
 from core.state import read, require
 
 
@@ -27,13 +27,8 @@ def prepare(engine,args,detect=stage1.detect):
         apt=dict(architecture=args.architecture,roots=args.roots,installed=[],
                  key=(folder/'docker.asc').read_bytes(),release=(folder/'InRelease').read_bytes(),
                  packages=(folder/'Packages.gz').read_bytes())
-    # Inspect before installing missing dependencies. Tool inputs are separately pinned.
-    settings={k:pair[1]['site/'+k] for k in installer.SITE}
-    stage1.preview('resume',settings,facts,prior=plan)
-    if apt:
-        debian.repository(args.target,facts,apt)
-    stage2.tools(base,args.package)
-    return engine.prepare(pair,plan,facts,base,target=args.target,apt=apt,source=args.source_receipt)
+    return engine.prepare(pair,plan,facts,base,target=args.target,apt=apt,
+                          source=args.source_receipt,packages=args.package)
 
 
 def main():
@@ -92,8 +87,23 @@ def main():
             engine.takeover(confirm('takeover '+ticket+' '+row['nonce']),old_stopped=stopped,ready=ready)
 
 
+def diagnostic(error):
+    # Only static, reviewed reasons may leave the process.
+    reasons={'not quiescent','wrong site','unexpected deployment','unexpected tree',
+             'unresolved host differences','supply one reviewed recovery receipt',
+             'invalid receipt','container preflight missing','bad package digest',
+             'missing tool','tool drift','version mismatch','image drift','wrong generation',
+             'rollback blocked','handoff denied','readiness check failed',
+             'plan changed, review a fresh preview','interactive confirmation required'}
+    if isinstance(error,BlockingIOError):
+        return 'staging already in progress'
+    if isinstance(error,ValueError) and str(error) in reasons:
+        return str(error)
+    return type(error).__name__
+
+
 if __name__=='__main__':
     try:
         main()
     except Exception as error:
-        sys.exit('Staging stopped ('+type(error).__name__+')')
+        sys.exit('Staging stopped ('+diagnostic(error)+')')
