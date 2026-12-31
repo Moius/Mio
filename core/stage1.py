@@ -195,7 +195,7 @@ def preview(mode,settings,facts,*,prior=None):
     if origin!='inspect':
         steps=['review-differences','verify-tools']
         if features['docker']:
-            steps+=['review-container-runtime']
+            steps+=['reuse-running-docker' if host.get('reuse_docker') else 'review-container-runtime']
         if origin=='restore':
             steps+=['verify-recovery-source','confirm-single-writer','restore-into-staging']
         steps+=['review-target']

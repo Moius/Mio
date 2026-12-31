@@ -83,6 +83,10 @@ def main():
                     facts=stage1.detect()
                     if not (facts['docker'] and facts['compose']):
                         return False
+                    repo=doc['repository']
+                    if repo.get('mode')=='existing' and any(
+                            facts[key]!=repo[key] for key in ('docker','compose')):
+                        return False
                 return confirm('verified target '+ticket)=='verified target '+ticket
             engine.takeover(confirm('takeover '+ticket+' '+row['nonce']),old_stopped=stopped,ready=ready)
 
@@ -91,6 +95,7 @@ def diagnostic(error):
     # Only static, reviewed reasons may leave the process.
     reasons={'not quiescent','wrong site','unexpected deployment','unexpected tree',
              'unresolved host differences','supply one reviewed recovery receipt',
+             'conflicting Docker setup','running Docker and Compose required',
              'invalid receipt','container preflight missing','bad package digest',
              'missing tool','tool drift','version mismatch','image drift','wrong generation',
              'rollback blocked','handoff denied','readiness check failed',

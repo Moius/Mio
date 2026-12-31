@@ -86,6 +86,44 @@ class Pair(unittest.TestCase):
         self.second = self.plan()
         inst.change(self.out,self.second)
 
+    def test_existing_docker(self):
+        from core import stage1,stage2
+        stage=stage2.Stage(self.out)
+        site=self.cfg/'site.toml'
+        reuse=b'\n[host]\nreuse_docker=true\n'
+        facts=dict(tools=dict(git='ok',python='ok'),mounts={},interfaces={},
+                   os=dict(ID='debian',VERSION_ID='11'),docker_state='active',
+                   docker='1.0',compose='2.0')
+        def prepare(**args):
+            plan=stage1.preview('expand',stage1.inputs(self.cfg),facts)
+            return stage.prepare(self.plan(),plan,facts,self.root,**args)
+        for cfg in (SITE+reuse,SITE.replace(b'docker=false',b'docker=true')+reuse.replace(b'true',b'1')):
+            site.write_bytes(cfg)
+            with self.assertRaises(ValueError):
+                stage1.preview('expand',stage1.inputs(self.cfg),facts)
+        enabled=SITE.replace(b'docker=false',b'docker=true')
+        site.write_bytes(enabled)
+        self.release('2')
+        with self.assertRaisesRegex(ValueError,'preflight missing'):
+            prepare()
+        site.write_bytes(enabled+reuse)
+        self.release('3')
+        plan=stage1.preview('expand',stage1.inputs(self.cfg),facts)
+        self.assertIn('reuse-running-docker',plan['steps'])
+        with patch.object(stage2.debian,'repository',side_effect=AssertionError), \
+             patch.object(stage2,'inventory',return_value=dict(python=dict(archive='a'*64))), \
+             patch.object(stage2.infra.Tool,'verify'):
+            for args in (dict(apt={}),dict(target=self.root)):
+                with self.assertRaisesRegex(ValueError,'conflicting Docker'):
+                    prepare(**args)
+            for key in ('docker','compose','docker_state'):
+                with patch.dict(facts,{key:None}),self.assertRaisesRegex(ValueError,'running Docker'):
+                    prepare()
+            generation=prepare()
+            self.assertEqual(stage.status()['effective'],'prepare')
+            self.assertEqual(stage.inspect()['repository'],dict(mode='existing',docker='1.0',compose='2.0'))
+            self.assertFalse((stage.versions/generation/'image/etc/apt').exists())
+
     def test_staged_handoff(self):
         from core import stage1,stage2
         stage=stage2.Stage(self.out)

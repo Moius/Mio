@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build on Debian 12 amd64. Arguments: tag, commit, tree, new output directory.
+# Build on Debian 11 amd64. Arguments: tag, commit, tree, new output directory.
 set -euo pipefail
 umask 022
 tag=$1 commit=$2 tree=$3 out=$4
@@ -50,8 +50,11 @@ cp git.tar.xz "$name/git-$gv.tar.xz"
 printf 'commit %s\ntree %s\n' "$commit" "$tree" > "$name/REVISION"
 chmod 755 "$name/bootstrap.sh"
 cat > "$name/README.txt" <<'HELP'
-Mio bootstrap for Debian 12/13 x86_64. Requires ca-certificates, libcurl
-and zlib. Use a private working directory and a verified release archive.
+Mio bootstrap for Debian 11/12/13 x86_64. Requires ca-certificates, libcurl,
+zlib and tzdata. Use a private working directory and a verified release archive.
+For a running Docker host, set reuse_docker = true under [host] in site.toml
+with [features] docker enabled. Omit APT inputs and --target in Stage 2.
+Docker APT initialization is available on Debian 12/13 only.
 Set DEPLOY to the HTTPS deployment repository URL, REV to its SHA-256
 commit, BRANCH to its branch and FRAMEWORK to the trusted framework URL.
 Use .git URLs without credentials. From the extracted directory run

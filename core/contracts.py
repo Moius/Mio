@@ -122,7 +122,7 @@ def _resource(res,features,hooks):
 
 
 def _host(host):
-    fields(host,'','interface ipv4 ipv6 mounts ports architecture')
+    fields(host,'','interface ipv4 ipv6 mounts ports architecture reuse_docker')
     for k in ('interface','architecture'):
         if k in host:
             matches(host[k],r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}')
@@ -237,6 +237,8 @@ def config(site, services, monitor):
         _resource(res,features,hooks)
     if 'host' in s:
         _host(s['host'])
+        reuse=s['host'].get('reuse_docker',False)
+        require(type(reuse) is bool and (not reuse or features['docker']), 'invalid Docker reuse')
     if 'backup' in s:
         from .backup import policy
         policy(s['backup'],hooks)

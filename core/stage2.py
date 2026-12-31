@@ -147,7 +147,12 @@ class Stage:
             source_id=None
         repo=None
         files={}
-        if site['features']['docker']:
+        if site.get('host',{}).get('reuse_docker'):
+            require(target is None and apt is None,'conflicting Docker setup')
+            require(facts.get('docker_state')=='active' and facts.get('docker')
+                    and facts.get('compose'),'running Docker and Compose required')
+            repo=dict(mode='existing',docker=facts['docker'],compose=facts['compose'])
+        elif site['features']['docker']:
             require(target and apt,'container preflight missing')
             sources,repo=debian.repository(target,facts,apt)
             files.update({k:(0o644,v) for k,v in sources.items()})
