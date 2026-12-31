@@ -37,11 +37,28 @@ jobs:
           verify verify-tag "$GITHUB_REF"
           verify verify-commit "$GITHUB_SHA"
           git checkout --detach "$GITHUB_SHA"
+      - name: Use the signed Bullseye security archive for Debian 11 only
+        run: |
+          apt_dir="$RUNNER_TEMP/bullseye-apt"
+          mkdir -m 755 "$apt_dir"
+          install -m 644 /etc/ssl/certs/ca-certificates.crt "$apt_dir/ca.crt"
+          cat > "$apt_dir/sources.list" <<'LIST'
+          deb https://deb.debian.org/debian bullseye main
+          deb https://archive.debian.org/debian-security bullseye-security main
+          LIST
+          cat > "$apt_dir/apt.conf" <<'CONF'
+          Dir::Etc::sourcelist "/ci-apt/sources.list";
+          Dir::Etc::sourceparts "-";
+          Acquire::https::CaInfo "/ci-apt/ca.crt";
+          Acquire::Retries "3";
+          APT::Update::Error-Mode "any";
+          CONF
       - name: Test and build on the Debian 11 baseline
         run: |
           python3 -IBS run_tests.py
           mkdir output
-          docker run --rm -v "$PWD:/src:ro" -v "$PWD/output:/out" debian:bullseye-slim \
+          docker run --rm -v "$RUNNER_TEMP/bullseye-apt:/ci-apt:ro" -e APT_CONFIG=/ci-apt/apt.conf \
+            -v "$PWD:/src:ro" -v "$PWD/output:/out" debian:bullseye-slim \
             bash -ec 'apt-get update -qq
               apt-get install -y --no-install-recommends build-essential ca-certificates curl libcurl4-openssl-dev perl xz-utils zlib1g-dev zstd
               bash /src/bootstrap/release.sh "$1" "$2" "$3" /out/dist' \
@@ -51,7 +68,11 @@ jobs:
           (cd output/dist && sha256sum -c SHA256SUMS)
           for suite in bullseye bookworm trixie; do
             echo "Testing $suite"
-            docker run --rm -v "$PWD/output/dist:/dist:ro" -v "$PWD/bootstrap/test-release.sh:/test.sh:ro" \
+            opts=()
+            if [[ $suite == bullseye ]]; then
+              opts=(-v "$RUNNER_TEMP/bullseye-apt:/ci-apt:ro" -e APT_CONFIG=/ci-apt/apt.conf)
+            fi
+            docker run --rm "${opts[@]}" -v "$PWD/output/dist:/dist:ro" -v "$PWD/bootstrap/test-release.sh:/test.sh:ro" \
               "debian:$suite-slim" bash -ec '
                 apt-get update -qq
                 curl_lib=libcurl4
