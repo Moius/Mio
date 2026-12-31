@@ -1,0 +1,71 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+jobs:
+  release:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify the signed tag and commit
+        env:
+          SIGNER: 838D54B8DD4E85F63B4C901AE51234D2D29F41F7
+        run: |
+          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]
+          git init -q --object-format=sha256
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags origin "$GITHUB_REF:$GITHUB_REF"
+          test "$(git rev-parse --show-object-format)" = sha256
+          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
+          test "$(git for-each-ref --format='%(tag)' "$GITHUB_REF")" = "$GITHUB_REF_NAME"
+          export GNUPGHOME="$RUNNER_TEMP/keyring"
+          mkdir -m 700 "$GNUPGHOME"
+          curl -qfsSL --retry 3 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY_OWNER.gpg" | gpg --batch --import
+          verify() {
+            git "$1" --raw "$2" 2>&1 | awk -v key="$SIGNER" '$2=="VALIDSIG" && $NF==key {ok=1} END {exit !ok}'
+          }
+          verify verify-tag "$GITHUB_REF"
+          verify verify-commit "$GITHUB_SHA"
+          git checkout --detach "$GITHUB_SHA"
+      - name: Test and build for Debian 12 and 13
+        run: |
+          python3 -IBS run_tests.py
+          mkdir output
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/output:/out" debian:bookworm-slim \
+            bash -ec 'apt-get update -qq
+              apt-get install -y --no-install-recommends build-essential ca-certificates curl libcurl4-openssl-dev perl xz-utils zlib1g-dev zstd
+              bash /src/bootstrap/release.sh "$1" "$2" "$3" /out/dist' \
+            build "$GITHUB_REF_NAME" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')"
+          cd output/dist
+          sha256sum -c SHA256SUMS
+          tar -xf mio-*.tar -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/mio-$GITHUB_REF_NAME-linux-x86_64"
+          awk '{print $1 "  " $2}' bootstrap.lock | sha256sum -c
+          tar -xzf git.tar.gz
+          tar -xzf python.tar.gz
+          bin/python3.14 -IBS -c 'import ssl, tomllib, ctypes, zoneinfo'
+          GIT_EXEC_PATH="$PWD/libexec/git-core" bin/git ls-remote --exit-code \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_REF^{}" | grep -F "$GITHUB_SHA"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: output/dist/*.tar
+      - name: Publish once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          if [[ $GITHUB_REF_NAME == *-* ]]; then flags+=(--prerelease); fi
+          git ls-remote --exit-code origin "$GITHUB_REF" | grep -F "$(git rev-parse "$GITHUB_REF")"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" \
+            --title "Mio $GITHUB_REF_NAME" --notes "Debian 12/13 x86_64 bootstrap. Verify before extracting with gh attestation verify mio-$GITHUB_REF_NAME-linux-x86_64.tar --repo $GITHUB_REPOSITORY --source-ref $GITHUB_REF --source-digest $GITHUB_SHA" \
+            output/dist/*.tar output/dist/SHA256SUMS
